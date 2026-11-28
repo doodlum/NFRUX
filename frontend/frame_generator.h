@@ -24,6 +24,7 @@ struct EvalInputs
     bool     onlyInside = false, cameraMotion = true, dynamicResolution = false;
     uint32_t internalWidth = 0, internalHeight = 0;
     void*    disable = nullptr;  // OutputDisableInterpolation: a host buffer told when the batch is only copies
+    uint64_t disableOffset = 0; // byte offset for a vkd3d-proton placed buffer
     uint64_t frameId = 0;        // BackbufferFrameID, 0 none
     uint32_t count = 1, index = 1;  // DLSSG.MultiFrameCount / MultiFrameIndex
 };

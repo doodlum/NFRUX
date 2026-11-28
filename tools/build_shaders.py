@@ -53,6 +53,11 @@ for n, s, d in [("kFiInitWarp", fi_ + "_00_init_warp_pass", D + fmt("rgba16f")),
                 ("kFiInpaint", fi_ + "_50_inpaint_pass", D + fmt("rgba16f"))]:
     passes.append((n, s, d, INV, 60))
     passes.append((n + "Batch", s, d + BATCH, INV, 60))
+passes.append(("kFiWarpFlowShared", fi_ + "_10_warp_flow_pass", D + fmt("rgba16f") + BATCH +
+               ["-DNFRUX_SHARE_WARP=1"], INV, 60))
+passes.append(("kDepthWinners", "shaders/frameinterpolation/dilate_for_preprocess", [], INV, 60))
+passes.append(("kFiPreprocessCachedBatch", fi_ + "_30_preprocess_pass",
+               D + fmt("rgba16f") + BATCH + ["-DNFRUX_DEPTH_WINNERS=1"], INV, 60))
 for suffix, f in [("Rgba16f", "rgba16f"), ("Rgb10a2", "rgb10_a2"), ("Rgba8", "rgba8")]:  # lanes in the colour's format
     for n, s in [("kFiDownsampleOf", "01_downsample_of_colour"), ("kFiDownsampleAll", "02_downsample_all_input"), ("kFiDownsampleColour", "03_downsample_colour")]:
         passes.append((n + suffix, fi_ + f"_{s}_pass", D + fmt(f), INV, 60))
@@ -156,20 +161,30 @@ LAYERS = [(3, 2, 5, 0, 16, 0, 1, 0, 0), (5, 1, 4, 0, 16, 0, 1, 0, 0), (3, 1, 4, 
 
 
 def conv(job):
-    l, dot4 = job
+    l, dot4, wave32 = job
     k, s, i0, i1, oc, rs, pc, tb, im = l
     n = "kConv_" + "_".join(map(str, l)) + ("_dot4" if dot4 else "")
     px = 4 if s == 1 else 2
     ocb = min(16, (oc + 3) & ~3)
-    d = dict(K=k, STRIDE=s, IC0=i0, IC1=i1, OC=oc, OCB=ocb, RESIZE=rs, PERCH=pc, TABLE=tb, IMAGE=im, DOT4=dot4, PX=px, GX=8, GY=8)
+    gy = 4 if wave32 else 8
+    if wave32:
+        px, ocb = 2, min(32, (oc + 3) & ~3)
+        n += "_wave32"
+    d = dict(K=k, STRIDE=s, IC0=i0, IC1=i1, OC=oc, OCB=ocb, RESIZE=rs, PERCH=pc, TABLE=tb, IMAGE=im,
+             DOT4=dot4, PX=px, GX=8, GY=gy, WAVE32=wave32)
     b = os.path.join(out, n + ".dxil")
-    run([DXC, "-nologo", "-T", "cs_6_4" if dot4 else "cs_6_0", "-E", "main", "-O3", *[f"-D{a}={v}" for a, v in d.items()],
+    run([DXC, "-nologo", "-T", "cs_6_6" if wave32 else "cs_6_4" if dot4 else "cs_6_0", "-E", "main", "-O3", *[f"-D{a}={v}" for a, v in d.items()],
          os.path.join("ml", "conv2d.hlsl"), "-Fo", b])
-    return l, dot4, px, ocb, n, open(b, "rb").read()
+    return l, dot4, wave32, px, ocb, gy, n, open(b, "rb").read()
 
 
+conv_jobs = [(l, d, wave32) for l in LAYERS for d, wave32 in ((0, 0), (1, 0), (1, 1))]
+# The 2× nearest resize with offset -1 is floor(x/2), after edge clamping.
+conv_jobs.extend((l[:5] + (2,) + l[6:], 1, 1) for l in LAYERS if l[5] == 1)
+# The blend and gate heads can write RGBA8_UINT views of the sampled textures on D3D12.
+conv_jobs.extend((l[:-1] + (1,), 1, 1) for l in LAYERS if l[4] in (1, 4))
 with cf.ThreadPoolExecutor() as ex:
-    convs = list(ex.map(conv, [(l, d) for l in LAYERS for d in (0, 1)]))
+    convs = list(ex.map(conv, conv_jobs))
 
 def arr(b):
     b = b + b"\0" * (-len(b) % 4)
@@ -183,11 +198,11 @@ with open(tmp, "w") as f:
         f.write(f"inline constexpr uint32_t {n}_spv[]={{{arr(spv)}}};\ninline constexpr uint32_t {n}_dxil[]={{{arr(dxil)}}};\n")
         f.write(f"inline constexpr ShaderBinding {n}_b[]={{" + ",".join(f"{{{b},BindKind::{k}}}" for b, k in binds) + "};\n")
         f.write(f'inline constexpr Shader {n}{{"{n}",{n}_spv,{len(spv)},{n}_dxil,{len(dxil)},{n}_b,{len(binds)},{sm}}};\n')
-    f.write("struct ConvShader { int32_t key[9]; bool dot4; uint32_t px, ocb; const uint32_t* dxil; size_t bytes; };\n")
-    for l, d, px, ocb, n, b in convs:
+    f.write("struct ConvShader { int32_t key[9]; bool dot4, wave32; uint32_t px, ocb, gy; const uint32_t* dxil; size_t bytes; };\n")
+    for l, d, wave32, px, ocb, gy, n, b in convs:
         f.write(f"inline constexpr uint32_t {n}[]={{{arr(b)}}};\n")
     f.write("inline constexpr ConvShader kConvs[]={" + ",".join(
-        f"{{{{{',' if 0 else ','.join([])}" if 0 else "{{" + ",".join(map(str, l)) + f"}},{'true' if d else 'false'},{px},{ocb},{n},{len(b)}}}" for l, d, px, ocb, n, b in convs) + "};\n")
+        "{{" + ",".join(map(str, l)) + f"}},{'true' if d else 'false'},{'true' if wave32 else 'false'},{px},{ocb},{gy},{n},{len(b)}}}" for l, d, wave32, px, ocb, gy, n, b in convs) + "};\n")
     f.write("}\n")
 os.replace(tmp, os.path.join(out, "nfrux_shaders.h"))
 KERNELS = {"scalar": ["-DML_PATH_SCALAR=1"], "dot4": ["-DML_PATH_DOT4=1"], "dot4_tiled": ["-DML_PATH_DOT4=1", "-DML_DOT4_TILED=1"],

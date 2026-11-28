@@ -116,8 +116,9 @@ int main(int argc, char** argv)
     int bad = 0;
     const uint32_t sizes[][2] = {{64, 64}, {744, 464}, {960, 544}};
     for (auto& wh : sizes)
-        for (int dot4 = 2 + nfrux::kCudaVariants - 1; dot4 >= 0; --dot4)  // 2 and up: CUDA, variant dot4 - 2
+        for (int dot4 = 2 + nfrux::kCudaVariants - 1; dot4 >= -1; --dot4)  // -1: wave32, 2 and up: CUDA, variant dot4 - 2
         {
+            if (dot4 == -1 && !nfrux::D3D12Graph::SupportsWave32(dev.Get())) continue;
             const uint32_t w = wh[0], h = wh[1];
             const int before = bad;
             const ffx_ml::GraphDesc desc = nfrux::DescribeModel(w, h);
@@ -126,7 +127,7 @@ int main(int argc, char** argv)
             std::unique_ptr<nfrux::CudaGraph> cu;
             const ULONGLONG t0 = GetTickCount64();
             if (dot4 >= 2) { if (!(cu = nfrux::CudaGraph::Create(dev.Get(), desc, &err, dot4 - 2))) { printf("%ux%u CUDA: not available: %s\n", w, h, err.c_str()); continue; } printf("CUDA created in %llu ms\n", GetTickCount64() - t0); }
-            else g = nfrux::D3D12Graph::Create(dev.Get(), desc, dot4 != 0, &err);
+            else g = nfrux::D3D12Graph::Create(dev.Get(), desc, dot4 != 0, &err, dot4 == -1);
             if (!g && !cu) { printf("%ux%u dot4=%d: create failed: %s\n", w, h, dot4, err.c_str()); return 1; }
             const uint64_t inSize = uint64_t(w) * h * nfrux::kInputChannels, outSize = uint64_t(w / 2) * (h / 2) * 4;
             auto up = Buf(dev.Get(), inSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -187,7 +188,7 @@ int main(int argc, char** argv)
                 rb->Unmap(0, nullptr);
             }
             std::sort(ms.begin(), ms.end());
-            printf("%ux%u %s: %d cases, %s, median %.3f ms\n", w, h, dot4 == 3 ? "CUDA rows" : dot4 == 2 ? "CUDA tiled" : dot4 ? "dot4" : "int32", cases, timing ? "timed" : bad > before ? "DIFFERENCES" : "exact", ms[ms.size() / 2]);
+            printf("%ux%u %s: %d cases, %s, median %.3f ms\n", w, h, dot4 == 3 ? "CUDA rows" : dot4 == 2 ? "CUDA tiled" : dot4 == -1 ? "dot4 wave32" : dot4 ? "dot4" : "int32", cases, timing ? "timed" : bad > before ? "DIFFERENCES" : "exact", ms[ms.size() / 2]);
         }
     uint64_t msgs = iq ? iq->GetNumStoredMessages() : 0;
     for (uint64_t i = 0; i < msgs && i < 8; ++i)

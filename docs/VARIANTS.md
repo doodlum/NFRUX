@@ -24,14 +24,14 @@ What can differ between two runs of the same frame. The ini and the environment 
 
 | Axis | Values | Where | Force with |
 |---|---|---|---|
-| API | D3D12, Vulkan | the game's | (the game) |
+| API | D3D12, Vulkan, vkd3d-proton Vulkan interop for a D3D12 caller | `frontend/ngx_exports.cpp` | `[D3D12] VulkanInterop` |
 | Rung | cuda, coopmat, dot4, scalar | `rhi/rhi_nri.cpp` MakeNetwork | `NFRUX_ML` / ini `Network` |
 | CUDA kernels | 0 tiled, 1 rows | `core/ml/cuda_network.cpp` (`kCudaVariants`) | `NFRUX_ML=cuda` + `NFRUX_TEST_CUDA_VARIANT` |
 | CUDA instruction | m8n8k16 (sm_75), m16n8k32 (sm_80 up) | MakeCudaPlan, by compute capability | (the GPU) |
 | Coopmat type | int8, fp16, bf16 (order per vendor) | `core/ml/vulkan_network.cpp` TuningFor `matOrder` | `NFRUX_ML=coopmat_int8` / `_fp16` / `_bf16` |
 | Coopmat tile | M x N x K from the driver; subgroups, subgroup size, preferred M per vendor | TuningFor | (the driver) |
 | Vulkan dot4 | tiled (acc, ocb, workgroup, k-split per vendor), untiled | TuningFor `dot4*` | `FFX_ML_DOT4_TILED`, `FFX_ML_DOT4_SUBGROUP` |
-| D3D12 dot4 / scalar | per-layer HLSL kernels | `core/ml/d3d12_network.cpp`, `core/ml/*.hlsl` | `NFRUX_ML=dot4` / `scalar` |
+| D3D12 dot4 / scalar | per-layer HLSL kernels with a wave32 dot4 variant | `core/ml/d3d12_network.cpp`, `core/ml/conv2d.hlsl` | `NFRUX_ML=dot4` + `NFRUX_TEST_D3D12_DOT4=0\|1`, or `NFRUX_ML=scalar` |
 | Passes | flow, warp, preprocess, inpaint, post-process (one build for all GPUs) | `core/interpolator.cpp`, `core/shaders`, `core/gpu` | - |
 
 ## By GPU family
@@ -57,7 +57,8 @@ reports in [bench/](bench/).
 | | Vulkan | | dot4 tiled | **inherited** | RDNA2 APU tuning |
 | | D3D12 | dot4 | dot4 | **untested** | no matrix path on D3D12 (gap 4) |
 | AMD RDNA2 / RDNA1 / GCN (RX 6000/5000, Vega, Steam Deck) | Vulkan | dot4, coopmat | dot4 tiled | **tuned** | RDNA2 APUs (acc 32, ocb 40, 8x8 workgroups, k-split 4); report not yet in bench/ |
-| | D3D12 | dot4 | dot4 | **untested** | |
+| | D3D12 | dot4 | dot4/1 wave32 | **tuned** | Steam Deck OLED uses 8×4 workgroups, two pixels per lane, and a bounds-check-free path for interior tiles. The network writes blend and gate textures directly when typed UAV stores are available. Standard dot4 remains eligible for timing. [Measurements](RESULTS.md#steam-deck-oled-d3d12-2026-11-28). |
+| Steam Deck | vkd3d-proton interop | dot4 | Vulkan dot4 wave32 | **measured** | Reuses the game’s Vulkan device, writes network outputs directly to textures, and records into the existing D3D12 list. [Measurements](RESULTS.md#steam-deck-oled-d3d12-2026-11-28). |
 | Intel Arc B (Battlemage) | Vulkan | coopmat, dot4 | coopmat int8 (8xNxK, SIMD16) | **untested** | TuningFor says "untuned" |
 | Intel Arc A (Alchemist) | Vulkan | dot4, coopmat | dot4 untiled | **untested** | coopmat below dot4 (quirk); Intel has no tiled-dot4 tuning (gap 3) |
 | Intel integrated | Vulkan | dot4, coopmat | dot4 untiled | **untested** | gap 3 |

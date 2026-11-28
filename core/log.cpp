@@ -23,6 +23,7 @@ const Known kKnown[] = {
     {"general", "ignorecrashmarkers", "NFRUX_IGNORE_MARKERS", true},
     {"general", "log", "NFRUX_LOG", false},
     {"d3d12", "network", nullptr, false},
+    {"d3d12", "vulkaninterop", "NFRUX_D3D12_VULKAN", true},
     {"vulkan", "network", nullptr, false},
     {"vulkan", "dot4tiled", "FFX_ML_DOT4_TILED", true},
     {"vulkan", "dot4subgroup", "FFX_ML_DOT4_SUBGROUP", false},

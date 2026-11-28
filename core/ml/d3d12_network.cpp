@@ -4,6 +4,7 @@
 #include "nfrux_shaders.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 
@@ -31,7 +32,17 @@ ComPtr<ID3D12Resource> MakeBuffer(ID3D12Device* device, uint64_t size, D3D12_HEA
 }
 }  // namespace
 
-std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_ml::GraphDesc& desc, bool dot4, std::string* error)
+bool D3D12Graph::SupportsWave32(ID3D12Device* device)
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_6};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options = {};
+    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) && sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6 &&
+           SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options, sizeof(options))) && options.WaveOps &&
+           options.WaveLaneCountMin <= 32 && options.WaveLaneCountMax >= 32;
+}
+
+std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_ml::GraphDesc& desc, bool dot4, std::string* error,
+                                              bool wave32, Pipelines* shared)
 {
     auto fail = [&](const std::string& m) -> std::unique_ptr<D3D12Graph> {
         if (error)
@@ -43,6 +54,8 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
     if (!ffx_ml::tosa::Parse(desc, parsed, error) || !ffx_ml::Lower(parsed, g, error))
         return nullptr;
     auto out = std::unique_ptr<D3D12Graph>(new D3D12Graph());
+    Pipelines local;
+    auto&     pipelines = shared ? *shared : local;
 
     // b0 the layer, t0..t3 and u0 as root views (all buffers).
     D3D12_ROOT_PARAMETER rp[6] = {};
@@ -55,9 +68,27 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
     ComPtr<ID3DBlob>          blob, err;
     static const auto serialize = reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
         GetProcAddress(LoadLibraryA("d3d12.dll"), "D3D12SerializeRootSignature"));
-    if (!serialize || FAILED(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
-        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&out->m_root))))
+    if (!pipelines.bufferRoot &&
+        (!serialize || FAILED(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+         FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&pipelines.bufferRoot)))))
         return fail("root signature");
+    out->m_root = pipelines.bufferRoot;
+
+    if (!desc.imageOutputs.empty())
+    {
+        if (!pipelines.imageRoot)
+        {
+            const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+            rp[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            rp[5].DescriptorTable = {1, &range};
+            blob.Reset();
+            err.Reset();
+            if (FAILED(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
+                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&pipelines.imageRoot))))
+                return fail("image root signature");
+        }
+        out->m_imageRoot = pipelines.imageRoot;
+    }
 
     std::vector<uint8_t> constants;
     auto align = [&] { constants.resize((constants.size() + 255) & ~size_t(255)); };
@@ -88,7 +119,6 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
     if (!input)
         return fail("no input");
 
-    std::map<const uint32_t*, ComPtr<ID3D12PipelineState>> psos;
     for (size_t li = 0; li < g.convs.size(); ++li)
     {
         const ffx_ml::FusedConv&   fc = g.convs[li];
@@ -112,19 +142,25 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
             ok = ok && t0.h == fc.inH && t0.w == fc.inW;
         if (!ok)
             return fail("unsupported layer" + at);
-        const int32_t key[9] = {c.kernelH, c.stride[0], ic0, ic1, fc.outC, s0.resize ? 1 : 0, r.perChannel ? 1 : 0, fc.table ? 1 : 0, 0};
+        const bool halfResize = wave32 && s0.resize && s0.scale == std::array<int32_t, 4>{4, 2, 4, 2} &&
+                                s0.offset == std::array<int32_t, 2>{-1, -1};
+        const int32_t resize = halfResize ? 2 : int32_t(s0.resize);
+        const bool image = dst.external &&
+            std::find(desc.imageOutputs.begin(), desc.imageOutputs.end(), dst.binding) != desc.imageOutputs.end();
+        const int32_t key[9] = {c.kernelH, c.stride[0], ic0, ic1, fc.outC, resize, r.perChannel ? 1 : 0, fc.table ? 1 : 0, int32_t(image)};
         const shaders::ConvShader* sh = nullptr;
         for (const auto& k : shaders::kConvs)
-            if (k.dot4 == dot4 && !memcmp(k.key, key, sizeof(key)))
+            if (k.dot4 == dot4 && k.wave32 == wave32 && !memcmp(k.key, key, sizeof(key)))
                 sh = &k;
         if (!sh)
             return fail("no kernel for the layer" + at);
         Layer l = {};
-        auto& pso = psos[sh->dxil];
+        l.image = image;
+        auto& pso = pipelines.states[sh->dxil];
         if (!pso)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
-            pd.pRootSignature = out->m_root.Get();
+            pd.pRootSignature = image ? out->m_imageRoot.Get() : out->m_root.Get();
             pd.CS             = {sh->dxil, sh->bytes};
             if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso))))
                 return fail("pipeline" + at);
@@ -143,7 +179,7 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
         align();
         l.params = constants.size();
         const uint32_t stride = (oc + 3) & ~3u;
-        std::vector<int32_t> p(stride * 3 + 64, 0);
+        std::vector<int32_t> p(stride * (wave32 ? 4 : 3) + 64, 0);
         for (uint32_t o = 0; o < oc; ++o)
         {
             int64_t sum = 0;
@@ -153,6 +189,11 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
             const uint32_t k = r.perChannel ? o : 0;
             p[stride + o]     = r.multiplier[k];
             p[2 * stride + o] = r.shift[k];
+            if (wave32)
+            {
+                const float factor = std::ldexp(static_cast<float>(r.multiplier[k]), -r.shift[k]);
+                memcpy(&p[3 * stride + 64 + o], &factor, sizeof(factor));
+            }
         }
         if (fc.table)
             memcpy(&p[3 * stride], fc.table->table.data(), 256);
@@ -164,7 +205,7 @@ std::unique_ptr<D3D12Graph> D3D12Graph::Create(ID3D12Device* device, const ffx_m
         l.src[1] = two ? slot[fc.sources[1].tensor] : l.src[0];
         l.dst    = slot[fc.output];
         l.groups[0] = (uint32_t(fc.outW) + sh->px * 8 - 1) / (sh->px * 8);
-        l.groups[1] = (uint32_t(fc.outH) + 7) / 8;
+        l.groups[1] = (uint32_t(fc.outH) + sh->gy - 1) / sh->gy;
         l.groups[2] = blocks;
         out->m_layers.push_back(l);
     }
@@ -185,7 +226,8 @@ void D3D12Graph::Record(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRE
 }
 
 void D3D12Graph::RecordBatch(ID3D12GraphicsCommandList* list, const D3D12Graph* const* graphs, const D3D12_GPU_VIRTUAL_ADDRESS* inputs,
-                             ID3D12Resource* const* const* outputs, uint32_t count, uint32_t outputPitch)
+                             ID3D12Resource* const* const* outputs, uint32_t count, uint32_t outputPitch,
+                             const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 2>* imageOutputs)
 {
     auto transition = [](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
         D3D12_RESOURCE_BARRIER x = {};
@@ -208,6 +250,7 @@ void D3D12Graph::RecordBatch(ID3D12GraphicsCommandList* list, const D3D12Graph* 
     for (uint32_t g = 0; g < count; ++g)
         state[g].assign(graphs[g]->m_tensors.size(), D3D12_RESOURCE_STATE_COMMON), layers = std::max(layers, graphs[g]->m_layers.size());
     ID3D12RootSignature* root = nullptr;
+    ID3D12PipelineState* pipeline = nullptr;
     for (size_t li = 0; li < layers; ++li)
     {
         for (uint32_t g = 0; g < count; ++g)
@@ -218,7 +261,9 @@ void D3D12Graph::RecordBatch(ID3D12GraphicsCommandList* list, const D3D12Graph* 
             auto want = [&](int32_t t, D3D12_RESOURCE_STATES s) {
                 if (t < 0 || state[g][t] == s)
                     return;
-                b.push_back(transition(graphs[g]->m_tensors[t].Get(), state[g][t], s));
+                // Private buffers start in COMMON and implicitly promote on first access.
+                if (state[g][t] != D3D12_RESOURCE_STATE_COMMON)
+                    b.push_back(transition(graphs[g]->m_tensors[t].Get(), state[g][t], s));
                 state[g][t] = s;
             };
             want(l.src[0], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -233,19 +278,24 @@ void D3D12Graph::RecordBatch(ID3D12GraphicsCommandList* list, const D3D12Graph* 
             if (li >= x.m_layers.size())
                 continue;
             const Layer& l = x.m_layers[li];
-            if (root != x.m_root.Get())
-                list->SetComputeRootSignature(root = x.m_root.Get());
+            auto* layerRoot = l.image ? x.m_imageRoot.Get() : x.m_root.Get();
+            if (root != layerRoot)
+                list->SetComputeRootSignature(root = layerRoot);
             const uint64_t base = x.m_constants->GetGPUVirtualAddress();
             auto va = [&](int32_t t) { return t >= 0 ? x.m_tensors[t]->GetGPUVirtualAddress() : t == -1 ? inputs[g] : outputs[g][-2 - t]->GetGPUVirtualAddress(); };
-            list->SetPipelineState(l.pso.Get());
+            if (pipeline != l.pso.Get())
+                list->SetPipelineState(pipeline = l.pso.Get());
             list->SetComputeRoot32BitConstants(0, 20, l.constants, 0);
-            if (l.dst < -1 && outputPitch)
+            if (!l.image && l.dst < -1 && outputPitch)
                 list->SetComputeRoot32BitConstant(0, outputPitch / 4, 17);
             list->SetComputeRootShaderResourceView(1, va(l.src[0]));
             list->SetComputeRootShaderResourceView(2, va(l.src[1]));
             list->SetComputeRootShaderResourceView(3, base + l.weights);
             list->SetComputeRootShaderResourceView(4, base + l.params);
-            list->SetComputeRootUnorderedAccessView(5, va(l.dst));
+            if (l.image)
+                list->SetComputeRootDescriptorTable(5, imageOutputs[g][-2 - l.dst]);
+            else
+                list->SetComputeRootUnorderedAccessView(5, va(l.dst));
             list->Dispatch(l.groups[0], l.groups[1], l.groups[2]);
         }
     }

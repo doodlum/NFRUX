@@ -55,7 +55,14 @@
 FFX_ARM_FRAMEINTERPOLATION_NUM_THREADS
 void main()
 {
-    s_ui[gl_LocalInvocationIndex] = UiPixel(int32_t2(gl_GlobalInvocationID.xy)) ? 1u : 0u;
-    barrier();
-    postprocess(int32_t2(gl_GlobalInvocationID.xy));
+    const int32_t2 pixel = int32_t2(gl_GlobalInvocationID.xy);
+#if !FFX_FRAMEINTERPOLATION_QUAD_UI
+    // These modes composite each pixel independently and never read the shared mask.
+    if (HasUiSource() && UiKind() != 2u && UiKind() != 3u)
+    {
+        s_ui[gl_LocalInvocationIndex] = UiPixel(pixel) ? 1u : 0u;
+        barrier();
+    }
+#endif
+    postprocess(pixel);
 }

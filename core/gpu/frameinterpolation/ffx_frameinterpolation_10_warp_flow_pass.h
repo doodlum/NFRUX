@@ -14,11 +14,22 @@
 
 const float kBilinearWeightThreshold = 0.1f;
 
-void Warp4Tap(int32_t2 dtId, float2 motion, float depth, float t, float s)
+#if NFRUX_SHARE_WARP
+void UpdateWarpMotionForStep(int32_t2 pos, uint32_t qdata, uint32_t step)
 {
-    float2   vector = motion * float2(MvDepthLaneSize());
-    uint32_t qdata  = qFloat(s * vector, depth);
+#define F(t) { imageAtomicMax(t, pos, qdata); return; }
+    NFRUX_PICK_AT(rw_warped_motion_qdata_tp1, F, step)
+#undef F
+}
+#endif
 
+uint32_t PackWarpMotion(float2 motion, float depth, float sign)
+{
+    return qFloat(sign * (motion * float2(MvDepthLaneSize())), depth);
+}
+
+void Warp4Tap(int32_t2 dtId, float2 motion, uint32_t qdata, float t, uint32_t step)
+{
     float2 warp_uv = (float2(dtId) + 0.5f) * MvDepthLaneSizeRcp();
     warp_uv += motion * t;
 
@@ -36,7 +47,11 @@ void Warp4Tap(int32_t2 dtId, float2 motion, float depth, float t, float s)
             continue;
         }
 
-        UpdateWarpMotionQDataTp1(FFX_MIN16_I2(store_pos), qdata);
+#if NFRUX_SHARE_WARP
+        UpdateWarpMotionForStep(store_pos, qdata, step);
+#else
+        UpdateWarpMotionQDataTp1(store_pos, qdata);
+#endif
     }
 }
 
@@ -88,7 +103,7 @@ void LoadNeighbours3x3(int32_t2 pos, int32_t2 depth_size, highp texture2D depth_
 float LoadDilatedDepth3x3(int32_t2 pos, highp texture2D depth_texture)
 {
     const int32_t  iSampleCount          = 9;
-    const int32_t2 depth_size            = int32_t2(textureSize(depth_texture, 0));
+    const int32_t2 depth_size            = MvDepthLaneSize();
     const int32_t2 offsets[iSampleCount] = {int32_t2(+0, +0),
                                             int32_t2(+1, +0),
                                             int32_t2(+0, +1),
@@ -103,7 +118,7 @@ float LoadDilatedDepth3x3(int32_t2 pos, highp texture2D depth_texture)
     int32_t2 unused[iSampleCount];
 
     LoadNeighbours3x3(pos, depth_size, depth_texture, depth_taps, unused);
-    depth_taps[0] = texelFetch(depth_texture, ClampTexelCoord(pos, depth_texture), 0).x;
+    depth_taps[0] = texelFetch(depth_texture, pos, 0).x;
 
     float best_depth = depth_taps[0];
 #pragma unroll
@@ -234,8 +249,6 @@ void warp_flow(int32_t2 output_pixel)
     int32_t  output_pixel_cont = output_pixel.x + output_pixel.y * mvDims.x;
     float2   uv                = (float2(output_pixel.xy) + 0.5f) * MvDepthLaneSizeRcp();
     int32_t2 iDepthCoord       = int32_t2(floor(uv * float2(textureSize(_DepthTp1Texture, 0))));
-    int32_t2 iDepthM1Coord     = int32_t2(floor(uv * float2(textureSize(r_depth_tm1, 0))));
-    int32_t2 iDMCoord          = int32_t2(floor(uv * float2(textureSize(_DynamicMaskTm1, 0))));
 
     //-------------------------------------------------------------------------
     // 2) Dilate depth t+1 and rendered motion in 3x3 region
@@ -277,7 +290,19 @@ void warp_flow(int32_t2 output_pixel)
     // Load and normalize p1 depth before scattering.
     float invMvArea  = MvDepthLaneSizeRcp().x * MvDepthLaneSizeRcp().y;
     depth_dilated_p1 = InvertAndNormalizeDepth(depth_dilated_p1, output_pixel_cont, invMvArea);
-    Warp4Tap(output_pixel, float2(mv_p1_f30_m1), depth_dilated_p1, 1.0f - Timestep(), 1.0f);
+#if NFRUX_SHARE_WARP
+    // Geometry, camera reprojection and packed motion are shared by all timesteps.
+    // The host writes zero for unused timesteps.
+    const uint32_t forwardData = PackWarpMotion(mv_p1_f30_m1, depth_dilated_p1, 1.0f);
+    for (uint32_t step = 0; step < 5; ++step)
+    {
+        const float t = Timestep(step);
+        if (t <= 0.0f) break;
+        Warp4Tap(output_pixel, float2(mv_p1_f30_m1), forwardData, 1.0f - t, step);
+    }
+#else
+    Warp4Tap(output_pixel, mv_p1_f30_m1, PackWarpMotion(mv_p1_f30_m1, depth_dilated_p1, 1.0f), 1.0f - Timestep(), 0u);
+#endif
 
     //-------------------------------------------------------------------------
     // Bidirectional scattering
@@ -286,7 +311,7 @@ void warp_flow(int32_t2 output_pixel)
     //-------------------------------------------------------------------------
     // 5) Dilate depth t-1 in 3x3 region
     //-------------------------------------------------------------------------
-    float depth_dilated_m1 = LoadDilatedDepth3x3(iDepthM1Coord, r_depth_tm1);
+    float depth_dilated_m1 = LoadDilatedDepth3x3(output_pixel, r_depth_tm1);
 
     //-------------------------------------------------------------------------
     // 6) Calculate dilated camera motion for t-1 to t+1 reprojection
@@ -300,8 +325,7 @@ void warp_flow(int32_t2 output_pixel)
     //-------------------------------------------------------------------------
     // 1 == Invalid vector
     // 0 == Valid vector to scatter
-    // uint32_t dynamic_mask_m1 = uint32_t(texelFetch(_DynamicMask, iDMCoord, 0).r);
-    uint32_t dynamic_mask_m1 = uint32_t(round(LoadDynamicMaskTm1(iDMCoord) * 255.0f));
+    uint32_t dynamic_mask_m1 = uint32_t(round(texelFetch(r_dynamic_mask_tm1, output_pixel, 0).r * 255.0f));
 
     uint32_t dynamic_mask_p1 = uint32_t(dynamic_mask(cm_p1_f30_m1 * float2(mvDims),
                                                    mv_p1_f30_m1 * float2(mvDims),
@@ -316,6 +340,26 @@ void warp_flow(int32_t2 output_pixel)
     // 8) Depth-aware scatter of t-1 data to intermediate t frame
     //-------------------------------------------------------------------------
 
+#if NFRUX_SHARE_WARP
+    const bool scatterBack = dynamic_mask_m1 + uint32_t(cm_m1_f30_p1_mask) == 0u;
+    uint32_t reverseData = 0u;
+    if (scatterBack)
+    {
+        depth_dilated_m1_preproj = InvertAndNormalizeDepth(depth_dilated_m1_preproj, output_pixel_cont, invMvArea);
+        reverseData = PackWarpMotion(cm_m1_f30_p1, depth_dilated_m1_preproj, -1.0f);
+    }
+    for (uint32_t step = 0; step < 5; ++step)
+    {
+        const float t = Timestep(step);
+        if (t <= 0.0f) break;
+        const float2 uv_m1 = uv - (mv_p1_f30_m1 * t);
+        const bool dynamic_oob = uv_m1.x < 0.0f || uv_m1.y < 0.0f || uv_m1.x >= 1.0f || uv_m1.y >= 1.0f;
+        if (dynamic_mask_p1 > 0u && dynamic_oob)
+            UpdateWarpMotionForStep(output_pixel, 0x7FFFFFFFu, step);
+        if (scatterBack)
+            Warp4Tap(output_pixel, float2(cm_m1_f30_p1), reverseData, t, step);
+    }
+#else
     float2 uv_m1       = uv - (mv_p1_f30_m1 * Timestep());
     bool   dynamic_oob = uv_m1.x < 0.0f || uv_m1.y < 0.0f || uv_m1.x >= 1.0f || uv_m1.y >= 1.0f;
 
@@ -334,7 +378,8 @@ void warp_flow(int32_t2 output_pixel)
     // Normalize reprojected depth before scattering.
     // Use reprojected depth for m1 data to ensure better depth comparison when scattering
     depth_dilated_m1_preproj = InvertAndNormalizeDepth(depth_dilated_m1_preproj, output_pixel_cont, invMvArea);
-    Warp4Tap(output_pixel, float2(cm_m1_f30_p1), depth_dilated_m1_preproj, Timestep(), -1.0f);
+    Warp4Tap(output_pixel, cm_m1_f30_p1, PackWarpMotion(cm_m1_f30_p1, depth_dilated_m1_preproj, -1.0f), Timestep(), 0u);
+#endif
 }
 
 #endif

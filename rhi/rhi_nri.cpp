@@ -19,6 +19,7 @@
 #include <Extensions/NRIWrapperVK.h>
 
 #include <algorithm>
+#include <cassert>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -120,6 +121,7 @@ struct NetN : Network
     std::unique_ptr<ffx_ml::Graph> vk;
     std::unique_ptr<BufN>          in, out[2];  // params, gate
     std::unique_ptr<TexN>          tex[2];
+    bool                           directParams = false;  // the Vulkan graph writes both output textures
     uint32_t                       width = 0;  // the input's; the self-check's is 64
     uint32_t                       pitch = 0, order[2] = {0, 1};  // D3D12: which of out[] the graph's output i is
     Rung                           rung = Rung::Scalar;           // what it runs on
@@ -138,6 +140,12 @@ public:
     Caps                    c;
     nri::Descriptor*        samplers[4] = {};
     nri::DescriptorPool*    pools[kSlots] = {};
+    // Two output views per network. Slot ownership also covers the descriptors
+    // copied for startup self-checks and the rung trials.
+    static constexpr uint32_t kImageDescriptors = 2 * kConstants;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> imageHeap;
+    uint32_t imageDescriptorsUsed = 0, imageDescriptorSize = 0;
+    bool descriptorPoolReady = false;
     nri::Buffer *           constants = nullptr, *tokenUp = nullptr, *tokenBack = nullptr, *ones = nullptr;
     uint64_t                onesSize = 0;
     std::vector<nri::Buffer*> old;
@@ -183,6 +191,7 @@ public:
         for (auto& x : reads) n.DestroyBuffer(x.buf);
         for (auto& x : freeReads) n.DestroyBuffer(x.second);
         for (auto& x : dying) n.DestroyBuffer(x.second);
+        imageHeap.Reset();
         if (dev) nri::nriDestroyDevice(dev);
     }
     const Caps& caps() const override { return c; }
@@ -237,6 +246,9 @@ public:
         }
         return true;
     }
+    bool d3dWave32 = false;
+    D3D12Graph::Pipelines d3dPipelines;
+    bool SteamDeck() const { return IsSteamDeckGpu(c.vendorId == uint32_t(nri::Vendor::AMD) ? c.deviceId : 0, c.name); }
     bool InitD3D12(ID3D12Device* device)
     {
         d3d = device;
@@ -252,6 +264,14 @@ public:
         }
         LogD3D12Messages(device);
         c.dot4 = c.shaderModel >= 0x64;
+        d3dWave32 = c.dot4 && D3D12Graph::SupportsWave32(device);
+        if (d3dWave32 && SteamDeck() && !EnvFlag("NFRUX_D3D12_PARAMS_COPY", false))
+        {
+            const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots * kImageDescriptors,
+                                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+            if (SUCCEEDED(d3d->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&imageHeap))))
+                imageDescriptorSize = d3d->GetDescriptorHandleIncrementSize(desc.Type);
+        }
         c.cuda  = c.vendorId == uint32_t(nri::Vendor::NVIDIA) && GetModuleHandleA("nvapi64.dll");
         IDXGIFactory4* factory = nullptr;
         if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))))
@@ -305,7 +325,7 @@ public:
     void MakePlan()
     {
         const Gpu g = GpuOf(c, isVk);
-        plan = PlanFor(g), cachePrefix = CachePrefix("nfru", g, c.driverVersion);
+        plan = PlanFor(g), cachePrefix = CachePrefix(d3dWave32 ? "nfru-wave32" : "nfru", g, c.driverVersion);
         std::string o;
         for (Rung r : plan.order) o += std::string(o.empty() ? "" : ", ") + RungName(r);
         Log("rungs: %s, order %s%s%s", plan.arch, o.c_str(), plan.quirk ? "; quirk: " : "", plan.quirk ? plan.quirk : "");
@@ -482,10 +502,18 @@ public:
     bool cacheRefused = false;  // the cached rung could not be made, or a self-check failed: the plan's ladder from here on
     const int cudaDefault = Env("NFRUX_TEST_CUDA_VARIANT") ? atoi(Env("NFRUX_TEST_CUDA_VARIANT")) : 0;  // kernel variant without a timed choice
     int       cudaVariant = cudaDefault;  // the CUDA kernels' variant (cuda_network.h) for the networks made next
+    int VariantCount(Rung r) const
+    {
+        if (r == Rung::Cuda) return kCudaVariants;
+        return r == Rung::Dot4 && d3dWave32 ? 2 : 1;
+    }
     std::unique_ptr<Network> CreateNetwork(uint32_t w, uint32_t h, std::string* error) override
     {
         std::lock_guard<std::mutex> lock(making);  // worker threads
-        if (const char* ml = Env("NFRUX_ML")) return MakeNetwork(w, h, error, ml, false);  // tests: strict
+        if (const char* ml = Env("NFRUX_ML")) {
+            const char* v = !isVk && !strcmp(ml, "dot4") ? Env("NFRUX_TEST_D3D12_DOT4") : nullptr;
+            return MakeNetwork(w, h, error, ml, false, v ? atoi(v) : -1);  // tests: strict
+        }
         if (const char* ml = iniRefused ? nullptr : Option(isVk ? "vulkan" : "d3d12", "network"))
         {
             std::string why;
@@ -503,10 +531,10 @@ public:
         if (!cacheRefused && CachedRung(cachePrefix, check ? -1 : int(ResolutionClass(w, h)), &r, &v))
         {
             std::string why = "unknown variant";
-            if (v < (r == Rung::Cuda ? kCudaVariants : 1))
+            if (v >= 0 && v < VariantCount(r))
             {
                 cudaVariant = v;
-                if (auto net = MakeNetwork(w, h, &why, RungName(r), true)) return net;
+                if (auto net = MakeNetwork(w, h, &why, RungName(r), true, v)) return net;
             }
             Log("cached rung %s cannot be used (%s): the automatic choice", RungLabel(r, v).c_str(), why.c_str());
             cudaVariant = cudaDefault, cacheRefused = true;
@@ -537,7 +565,7 @@ public:
         auto t = std::make_unique<Trial>();
         t->w = w, t->cls = ResolutionClass(w, h);
         for (Rung r : plan.order)
-        for (int variant = 0; variant < (r == Rung::Cuda ? kCudaVariants : 1); ++variant)  // CUDA: each kernel variant
+        for (int variant = 0; variant < VariantCount(r); ++variant)
         {
             // The floor is not timed: never faster than dot4, and many times slower at 4K.
             if (r == Rung::Scalar || (r == Rung::Cuda && cudaState != 1) || (r == Rung::CoopMat && !c.cooperativeMatrix) || (r == Rung::Dot4 && !c.dot4)) continue;
@@ -547,7 +575,7 @@ public:
             const std::string mm = matMarker;
             std::string why;
             matMarker.clear(), quiet = true, cudaVariant = variant;
-            auto net = MakeNetwork(w, h, &why, RungName(r), true);
+            auto net = MakeNetwork(w, h, &why, RungName(r), true, variant);
             cudaVariant = cudaDefault;
             if (!matMarker.empty() && matMarker != mm) { if (net) t->markers.push_back(matMarker); else MarkerOk(matMarker); }
             rung = sr, topRung = st, cudaState = cs, lastFloat = lf, vkCuda = vc, matMarker = mm, quiet = false;
@@ -649,7 +677,7 @@ public:
         }
         return ms;
     }
-    std::unique_ptr<Network> MakeNetwork(uint32_t w, uint32_t h, std::string* error, const char* ml, bool guarded)  // guarded: crash markers count for a forced CUDA too
+    std::unique_ptr<Network> MakeNetwork(uint32_t w, uint32_t h, std::string* error, const char* ml, bool guarded, int variant = -1)  // guarded: crash markers count for a forced CUDA too
     {
         auto net = std::make_unique<NetN>();
         const ModelBindings mb = GetModelBindings();
@@ -726,9 +754,24 @@ public:
                         sel.rescaleFloat = false, rung = sel.path == ffx_ml::Path::Dot4 ? 1 : 2;
                     }
                 }
-                net->vk = ffx_ml::Graph::Create(dc, sel, DescribeModel(w, h), error);
+                auto desc = DescribeModel(w, h);
+                if (sel.path == ffx_ml::Path::Dot4 && sel.dot4Tiled && SteamDeck() &&
+                    !EnvFlag("NFRUX_VULKAN_PARAMS_COPY", false))
+                {
+                    for (auto& t : net->tex) t = MakeTex(nri::Format::RGBA8_SNORM, w / 2, h / 2, true, nri::Format::R32_UINT);
+                    if (net->tex[0] && net->tex[0]->uav && net->tex[1] && net->tex[1]->uav)
+                    {
+                        desc.imageOutputs = {mb.params, mb.gate};
+                        net->vk = ffx_ml::Graph::Create(dc, sel, desc, nullptr);
+                        net->directParams = net->vk && net->vk->WritesImages();
+                        desc.imageOutputs.clear();
+                    }
+                    if (!net->directParams) net->tex[0].reset(), net->tex[1].reset();
+                }
+                if (!net->directParams) net->vk = ffx_ml::Graph::Create(dc, sel, desc, error);
                 if (!net->vk) return nullptr;
                 what = sel.Describe();
+                if (net->directParams) what += ", direct params";
                 net->rung = sel.path == ffx_ml::Path::CoopMat ? Rung::CoopMat : sel.path == ffx_ml::Path::Dot4 ? Rung::Dot4 : Rung::Scalar;
             }
             vkCuda = net->cudaVk != nullptr;
@@ -746,11 +789,44 @@ public:
                 if (forced && !net->cuda) { if (error) *error = "NFRUX_ML=cuda: " + why; return nullptr; }
             }
             const bool dot4 = c.dot4 && topRung < 2 && !(ml && !strcmp(ml, "scalar"));
-            if (!net->cuda) net->d3d = D3D12Graph::Create(d3d, DescribeModel(w, h), dot4, error);
+            bool wave32 = false;
+            if (!net->cuda)
+            {
+                if (dot4 && variant > 0 && (!d3dWave32 || variant != 1))
+                {
+                    if (error) *error = "D3D12 wave32 dot4 is unavailable";
+                    return nullptr;
+                }
+                const bool deck = SteamDeck();
+                wave32 = dot4 && d3dWave32 && (variant == 1 || (variant < 0 && deck));
+                auto desc = DescribeModel(w, h);
+                if (wave32 && imageHeap)
+                {
+                    for (auto& t : net->tex)
+                        t = MakeTex(nri::Format::RGBA8_SNORM, w / 2, h / 2, true, nri::Format::RGBA8_UINT);
+                    if (net->tex[0] && net->tex[0]->uav && net->tex[1] && net->tex[1]->uav)
+                    {
+                        desc.imageOutputs = {mb.params, mb.gate};
+                        net->d3d = D3D12Graph::Create(d3d, desc, dot4, nullptr, wave32, &d3dPipelines);
+                        net->directParams = bool(net->d3d);
+                        desc.imageOutputs.clear();
+                    }
+                    if (!net->directParams)
+                        net->tex[0].reset(), net->tex[1].reset();
+                }
+                if (!net->d3d)
+                    net->d3d = D3D12Graph::Create(d3d, desc, dot4, error, wave32, &d3dPipelines);
+                if (!net->d3d && wave32 && variant < 0)
+                {
+                    wave32 = false;
+                    net->d3d = D3D12Graph::Create(d3d, desc, dot4, error, false, &d3dPipelines);
+                }
+            }
             if (!net->d3d && !net->cuda) return nullptr;
             rung = net->cuda ? 0 : dot4 ? 1 : 2;
             net->rung = net->cuda ? Rung::Cuda : dot4 ? Rung::Dot4 : Rung::Scalar;
-            what = net->cuda ? "CUDA kernels, int8 tensor cores" : dot4 ? "shader model 6.4 packed dot product" : "shader model 6.0 integers";
+            what = net->cuda ? "CUDA kernels, int8 tensor cores" : wave32 ? "shader model 6.6 wave32 packed dot product" : dot4 ? "shader model 6.4 packed dot product" : "shader model 6.0 integers";
+            if (net->directParams) what += ", direct params";
             for (uint32_t i = 0; i < 2; ++i) net->order[i] = (net->cuda ? net->cuda->outputBinding(i) : net->d3d->outputBinding(i)) == mb.params ? 0 : 1;
         }
         net->width = w;
@@ -764,9 +840,12 @@ public:
         bool ok = net->in != nullptr;
         for (uint32_t i = 0; i < 2; ++i)
         {
-            net->out[i] = make(1 + i, uint64_t(net->pitch) * (h / 2));
-            net->tex[i] = MakeTex(nri::Format::RGBA8_SNORM, w / 2, h / 2, false);
-            ok = ok && net->out[i] && net->tex[i];
+            if (!net->directParams)
+            {
+                net->out[i] = make(1 + i, uint64_t(net->pitch) * (h / 2));
+                net->tex[i] = MakeTex(nri::Format::RGBA8_SNORM, w / 2, h / 2, false);
+            }
+            ok = ok && net->tex[i] && (net->directParams || net->out[i]);
             if (ok) net->tex[i]->format = Format::RGBA8Snorm;
         }
         if (!ok) { if (error) *error = "out of memory"; return nullptr; }
@@ -851,11 +930,17 @@ public:
         }
         if (!TakeSlot()) { n.DestroyCommandBuffer(cmd), cmd = nullptr; return false; }
         pending.clear(), ++group;
-        usedConstants    = 0;
-        n.ResetDescriptorPool(*pools[slot]);
-        n.CmdSetDescriptorPool(*cmd, *pools[slot]);
+        usedConstants = imageDescriptorsUsed = 0;
+        descriptorPoolReady = false;
         boundPass = nullptr;  // the host's list: nothing of ours is bound
         return true;
+    }
+    void PrepareDescriptorPool()
+    {
+        if (descriptorPoolReady) return;
+        n.ResetDescriptorPool(*pools[slot]);
+        n.CmdSetDescriptorPool(*cmd, *pools[slot]);
+        descriptorPoolReady = true;
     }
     void EndFrame() override
     {
@@ -895,17 +980,18 @@ public:
         wrapped.clear(), wrappedHome.clear();
         cmd = nullptr, t_recording = false;
     }
-    Texture* Wrap(const ExternalImage& e, bool output) override
+    Texture* Wrap(const ExternalImage& e, bool output, bool copyOnly) override
     {
-        if (!output && IsSrgb(e)) return Stored(e);
-        return WrapRaw(e, output);
+        if (!copyOnly && !output && IsSrgb(e)) return Stored(e);
+        return WrapRaw(e, output, copyOnly);
     }
-    Texture* WrapRaw(const ExternalImage& e, bool output)
+    Texture* WrapRaw(const ExternalImage& e, bool output, bool copyOnly = false)
     {
         for (auto& t : wrapped) if (t->native == uint64_t(e.handle)) return t.get();
         auto t = std::make_unique<TexN>();
         t->dev = this, t->native = uint64_t(e.handle), t->width = e.width, t->height = e.height, t->format = Format::Native;
         const nri::Format f = HostFormat(e);
+        D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
         if (isVk)
         {
             nri::TextureVKDesc d = {};
@@ -918,18 +1004,32 @@ public:
         {
             auto* r = static_cast<ID3D12Resource*>(e.handle);
             const D3D12_RESOURCE_DESC ds = r->GetDesc();
-            t->width = uint32_t(ds.Width), t->height = ds.Height;
+            t->width = uint32_t(ds.Width), t->height = ds.Height, flags = ds.Flags;
             nri::TextureD3D12Desc d = {r, int32_t(nri::nriConvertNRIFormatToDXGI(f))};
             if (!NRI_OK(nd3.CreateTextureD3D12(*dev, d, t->tex))) return nullptr;
         }
         if (IsDepth(f)) t->planes = nri::PlaneBits::DEPTH;
         // A D3D12 output with unordered access in one of the composite's formats: the composite can write it (Texture::storeFormat).
         const Format store = StoreClass(f);
-        const bool storage = output && !isVk && !IsSrgb(e) && store != Format::Unknown && (static_cast<ID3D12Resource*>(e.handle)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+        const bool storage = !copyOnly && output && !isVk && !IsSrgb(e) && store != Format::Unknown && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
                              (uint32_t(n.GetFormatSupport(*dev, f)) & uint32_t(nri::FormatSupportBits::STORAGE_TEXTURE)) != 0;
-        if (!IsSrgb(e) && !Views(*t, f, storage)) return nullptr;
+        if (!copyOnly && !IsSrgb(e) && !Views(*t, f, storage)) return nullptr;
         if (storage) t->storeFormat = store;
-        const nri::AccessLayoutStage& home = isVk ? (!output && e.state == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? kHostVkRead : kHostVk) : output ? kUav : e.state == D3D12_RESOURCE_STATE_COPY_DEST ? kDst : kSrv;
+        nri::AccessLayoutStage home = output ? kUav : e.state == D3D12_RESOURCE_STATE_COPY_DEST ? kDst : kSrv;
+        if (isVk)
+        {
+            home = kHostVk;
+            switch (e.state)
+            {
+            case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: home = kHostVkRead; break;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+                home = {nri::AccessBits::SHADER_RESOURCE | nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_READ, nri::Layout::DEPTH_STENCIL_READONLY, nri::StageBits::ALL}; break;
+            case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: home = kSrc; break;
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: home = kDst; break;
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+                home = {nri::AccessBits::COLOR_ATTACHMENT, nri::Layout::COLOR_ATTACHMENT, nri::StageBits::ALL}; break;
+            }
+        }
         if (!isVk && !output && e.state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE && e.state != D3D12_RESOURCE_STATE_COPY_DEST)
         {
             // Another state: to the guide's and back, where this list can. A COMPUTE list cannot name states with pixel or attachment bits; one that has NON_PIXEL is readable as it is.
@@ -1024,7 +1124,7 @@ public:
         Copy(s, sx, sy, d, dx, dy, std::min({w, s.width - sx, d.width - dx}), std::min({h, s.height - sy, d.height - dy}));
     }
     // A word into one of the host's buffers (D3D12: in COPY_DEST, as Streamline gives it).
-    void WriteWord(void* buffer, uint32_t value) override
+    void WriteWord(void* buffer, uint32_t value, uint64_t offset) override
     {
         Drain();
         if (isVk)
@@ -1034,7 +1134,7 @@ public:
             const auto fill = reinterpret_cast<PFN_vkCmdFillBuffer>(vk.gdpa(vk.device, "vkCmdFillBuffer"));
             VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
             barrier(vc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
-            fill(vc, reinterpret_cast<VkBuffer>(buffer), 0, 4, value);
+            fill(vc, reinterpret_cast<VkBuffer>(buffer), offset, 4, value);
             b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             barrier(vc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
             return;
@@ -1043,7 +1143,7 @@ public:
         auto* res = static_cast<ID3D12Resource*>(buffer);
         ID3D12GraphicsCommandList2* l2 = nullptr;
         if (FAILED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&l2)))) return;
-        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {res->GetGPUVirtualAddress(), value};
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {res->GetGPUVirtualAddress() + offset, value};
         l2->WriteBufferImmediate(1, &p, nullptr);
         l2->Release();
     }
@@ -1091,7 +1191,10 @@ public:
         {
             auto& x = static_cast<NetN&>(*nets[i]);
             To(*x.in, x.cuda ? nri::AccessBits::SHADER_RESOURCE_STORAGE : nri::AccessBits::SHADER_RESOURCE, nri::StageBits::COMPUTE_SHADER);
-            for (auto& o : x.out) To(*o, nri::AccessBits::SHADER_RESOURCE_STORAGE, nri::StageBits::COMPUTE_SHADER);
+            if (x.directParams)
+                for (auto& t : x.tex) To(*t, kUav);
+            else
+                for (auto& o : x.out) To(*o, nri::AccessBits::SHADER_RESOURCE_STORAGE, nri::StageBits::COMPUTE_SHADER);
         }
         Flush();
         if (isVk)
@@ -1123,7 +1226,14 @@ public:
             {
                 auto& x = static_cast<NetN&>(*nets[i]);
                 auto  b = [&](const BufN& f) { return VkBuffer(n.GetBufferNativeObject(f.buf)); };
-                t[i][0] = {mb.input, b(*x.in), 0}, t[i][1] = {mb.params, b(*x.out[0]), 0}, t[i][2] = {mb.gate, b(*x.out[1]), 0};
+                t[i][0] = {mb.input, b(*x.in), 0};
+                for (uint32_t k = 0; k < 2; ++k)
+                {
+                    auto& out = t[i][k + 1];
+                    // The image shader ignores the buffer slot, but the descriptor still needs a valid buffer.
+                    out = {k == 0 ? mb.params : mb.gate, x.directParams ? t[i][0].buffer : b(*x.out[k]), 0};
+                    if (x.directParams) out.image = VkImageView(n.GetDescriptorNativeObject(x.tex[k]->uav));
+                }
                 g[i] = x.vk.get(), sets[i] = t[i].data();
             }
             if (count == 1) g[0]->Record(static_cast<VkCommandBuffer>(nativeCmd), sets[0], 3);
@@ -1151,22 +1261,55 @@ public:
             std::vector<const D3D12Graph*> dg;
             std::vector<D3D12_GPU_VIRTUAL_ADDRESS> di;
             std::vector<std::array<ID3D12Resource*, 2>> dout;
+            std::vector<std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 2>> imageOutputs;
+            if (imageHeap) imageOutputs.resize(count);
+            bool images = false;
+            auto* const list = static_cast<ID3D12GraphicsCommandList*>(nativeCmd);
             for (uint32_t i = 0; i < count; ++i)
             {
                 auto& x = static_cast<NetN&>(*nets[i]);
                 if (x.cuda) continue;
                 auto  r = [&](const BufN& f) { return reinterpret_cast<ID3D12Resource*>(n.GetBufferNativeObject(f.buf)); };
-                dg.push_back(x.d3d.get()), di.push_back(r(*x.in)->GetGPUVirtualAddress()), dout.push_back({r(*x.out[x.order[0]]), r(*x.out[x.order[1]])}), pitch = x.pitch;
+                dg.push_back(x.d3d.get());
+                di.push_back(r(*x.in)->GetGPUVirtualAddress());
+                if (!x.directParams)
+                    dout.push_back({r(*x.out[x.order[0]]), r(*x.out[x.order[1]])});
+                else
+                {
+                    assert(imageDescriptorsUsed + 2 <= kImageDescriptors);
+                    auto& descriptors = imageOutputs[dg.size() - 1];
+                    const auto host = imageHeap->GetCPUDescriptorHandleForHeapStart();
+                    const auto gpu = imageHeap->GetGPUDescriptorHandleForHeapStart();
+                    for (uint32_t j = 0; j < 2; ++j)
+                    {
+                        const SIZE_T offset = (slot * kImageDescriptors + imageDescriptorsUsed++) * imageDescriptorSize;
+                        d3d->CopyDescriptorsSimple(1, {host.ptr + offset}, {SIZE_T(n.GetDescriptorNativeObject(x.tex[x.order[j]]->uav))},
+                                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        descriptors[j] = {gpu.ptr + offset};
+                    }
+                    dout.emplace_back();
+                    images = true;
+                }
+                pitch = x.pitch;
             }
             std::vector<ID3D12Resource* const*> dp;
             for (auto& o : dout) dp.push_back(o.data());
-            if (!dg.empty()) D3D12Graph::RecordBatch(static_cast<ID3D12GraphicsCommandList*>(nativeCmd), dg.data(), di.data(), dp.data(), uint32_t(dg.size()), pitch);
+            if (images)
+            {
+                ID3D12DescriptorHeap* heap = imageHeap.Get();
+                list->SetDescriptorHeaps(1, &heap);
+            }
+            if (!dg.empty())
+                D3D12Graph::RecordBatch(list, dg.data(), di.data(), dp.data(), uint32_t(dg.size()), pitch, images ? imageOutputs.data() : nullptr);
+            if (images && descriptorPoolReady)
+                n.CmdSetDescriptorPool(*cmd, *pools[slot]);
         }
         boundPass = nullptr;  // the networks set their own pipelines on the native list
         for (uint32_t i = 0; i < count; ++i)
             for (uint32_t k = 0; k < 2; ++k)
             {
                 auto& x = static_cast<NetN&>(*nets[i]);
+                if (x.directParams) continue;
                 To(*x.out[k], nri::AccessBits::COPY_SOURCE, nri::StageBits::COPY), To(*x.tex[k], kDst);
             }
         Flush();
@@ -1174,6 +1317,7 @@ public:
             for (uint32_t k = 0; k < 2; ++k)
             {
                 auto& x = static_cast<NetN&>(*nets[i]);
+                if (x.directParams) continue;
                 nri::TextureDataLayoutDesc l = {0, x.pitch, x.pitch * x.tex[k]->height};
                 nri::TextureRegionDesc r = {};
                 r.width = nri::WHOLE_SIZE, r.height = nri::WHOLE_SIZE, r.depth = 1;
@@ -1267,23 +1411,38 @@ PassN::~PassN() { if (pipeline) dev->n.DestroyPipeline(pipeline); if (layout) de
 bool PassN::Dispatch(const Bind* binds, uint32_t count, uint32_t gx, uint32_t gy, uint32_t gz)
 {
     DevN& d = *dev;
+    d.PrepareDescriptorPool();
     nri::DescriptorSet* set = nullptr;
     if (!NRI_OK(d.n.AllocateDescriptorSets(*d.pools[d.slot], *layout, 0, &set, 1, 0))) return Log("%s: out of descriptor sets", name.c_str()), false;
     constexpr size_t kMaxBindings = 96;  // a batched pass binds its per-timestep resources once a timestep
     if (bindings.size() > kMaxBindings) return Log("%s: %zu bindings", name.c_str(), bindings.size()), false;
     nri::Descriptor*               ds[kMaxBindings];
     nri::UpdateDescriptorRangeDesc up[kMaxBindings];
-    // Joins the pending group unless it touches what the group writes, or writes what the group touches (one dispatch may bind a texture twice).
+    const Bind* supplied[kMaxBindings] = {};
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint32_t binding = binds[i].binding;
+        if (binding < kMaxBindings && !supplied[binding])
+            supplied[binding] = &binds[i];
+    }
+    const auto find = [&](uint32_t binding) -> const Bind* {
+        if (binding < kMaxBindings) return supplied[binding];
+        for (uint32_t i = 0; i < count; ++i)
+            if (binds[i].binding == binding) return &binds[i];
+        return nullptr;
+    };
+    // Join the group unless a binding conflicts with an earlier dispatch.
     const uint32_t serial = ++d.dispatchSerial;
     bool conflict = !d.grouping;
-    for (uint32_t k = 0; k < count && !conflict; ++k)
+    for (size_t i = 0; i < bindings.size() && !conflict; ++i)
     {
-        const Bind& f = binds[k];
-        bool w = false, found = false;
-        for (const ShaderBinding& b : bindings) if (b.binding == f.binding) w = b.kind == BindKind::UavTexture || b.kind == BindKind::UavBuffer, found = true;
-        if (!found) continue;
-        if (f.texture) { auto& x = static_cast<const TexN&>(*f.texture); conflict = x.group == d.group && x.dispatch != serial && (x.groupWrite || w); }
-        else if (f.buffer) { auto& x = static_cast<const BufN&>(*f.buffer); conflict = x.group == d.group && x.dispatch != serial && (x.groupWrite || w); }
+        const ShaderBinding& b = bindings[i];
+        if (b.kind == BindKind::Sampler || b.kind == BindKind::Cbv) continue;
+        const Bind* f = find(b.binding);
+        if (!f) continue;
+        const bool w = b.kind == BindKind::UavTexture || b.kind == BindKind::UavBuffer;
+        if (f->texture) { auto& x = static_cast<const TexN&>(*f->texture); conflict = x.group == d.group && x.dispatch != serial && (x.groupWrite || w); }
+        else if (f->buffer) { auto& x = static_cast<const BufN&>(*f->buffer); conflict = x.group == d.group && x.dispatch != serial && (x.groupWrite || w); }
     }
     if (conflict) d.Drain();
     auto mark = [&](uint32_t& g, uint32_t& disp, bool& gw, bool w) {
@@ -1293,8 +1452,7 @@ bool PassN::Dispatch(const Bind* binds, uint32_t count, uint32_t gx, uint32_t gy
     for (size_t i = 0; i < bindings.size(); ++i)
     {
         const ShaderBinding& b = bindings[i];
-        const Bind* f = nullptr;
-        for (uint32_t k = 0; k < count && !f; ++k) if (binds[k].binding == b.binding) f = &binds[k];
+        const Bind* f = b.kind == BindKind::Sampler ? nullptr : find(b.binding);
         if (b.kind == BindKind::Sampler) ds[i] = b.binding >= 1000 && b.binding < 1004 ? d.samplers[b.binding - 1000] : nullptr;
         else if (!f) return Log("%s: binding %u unbound", name.c_str(), b.binding), false;
         else if (b.kind == BindKind::Cbv)

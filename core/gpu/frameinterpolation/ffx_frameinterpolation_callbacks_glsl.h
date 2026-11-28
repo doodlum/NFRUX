@@ -61,7 +61,8 @@ FfxUInt32 TimestepIndex()
 }
 #define NFRUX_SLOTS(decl, b, name) decl(b, name) decl((b) + 16, name##_1) decl((b) + 32, name##_2) decl((b) + 48, name##_3) decl((b) + 64, name##_4)
 // F(texture) is a statement that returns.
-#define NFRUX_PICK(name, F) switch (TimestepIndex()) { case 1u: F(name##_1) case 2u: F(name##_2) case 3u: F(name##_3) case 4u: F(name##_4) } F(name)
+#define NFRUX_PICK_AT(name, F, step) switch (step) { case 1u: F(name##_1) case 2u: F(name##_2) case 3u: F(name##_3) case 4u: F(name##_4) } F(name)
+#define NFRUX_PICK(name, F) NFRUX_PICK_AT(name, F, TimestepIndex())
 #else
 FfxUInt32 TimestepIndex()
 {
@@ -192,10 +193,14 @@ FfxBoolean Reset()
     return cbFI._Reset == 1;
 }
 
+FfxFloat32 Timestep(FfxUInt32 index)
+{
+    return index == 0u ? cbFI._Timestep : cbFI._TimestepsAfterFirst[index - 1u];
+}
+
 FfxFloat32 Timestep()
 {
-    const FfxUInt32 i = TimestepIndex();
-    return i == 0u ? cbFI._Timestep : cbFI._TimestepsAfterFirst[i - 1u];
+    return Timestep(TimestepIndex());
 }
 
 FfxUInt32 RandomSeed()
@@ -458,10 +463,6 @@ void LoadWarpedMotionQDataTP1Around(FFX_PARAMETER_IN FfxInt32x2 pixel, FFX_PARAM
 #undef F
 }
 
-FfxInt32x2 WarpedMotionQDataTP1Size()  // every timestep's
-{
-    return FfxInt32x2(textureSize(r_warped_motion_qdata_tp1, 0));
-}
 #endif
 
 #if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_WARP_FLOW_QDATA_TM1)
