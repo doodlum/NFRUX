@@ -72,7 +72,7 @@ bool QuadAny(bool b)
 shared uint32_t s_ui[FFX_FRAMEINTERPOLATION_THREAD_GROUP_WIDTH * FFX_FRAMEINTERPOLATION_THREAD_GROUP_HEIGHT];
 bool UiPixel(int32_t2 p)
 {
-    if (any(greaterThanEqual(p, DisplaySize())) || UiKind() == 2u || UiKind() == 3u || !HasUiSource())
+    if (any(greaterThanEqual(p, DisplaySize())))
         return false;
     if (UiKind() == 4u || UiKind() == 5u)
         return LoadUiAlpha(p, UiKind() == 5u) > FFX_MIN16_F(0.4f);
@@ -104,8 +104,8 @@ void postprocess(int32_t2 output_pixel)
     //-------------------------------------------------------------------------
     float2 uv = (float2(output_pixel.xy) + 0.5f) * DisplaySizeRcp();
 
-    float2   mvDepthLanef = float2(MvDepthLaneSize());
-    int32_t2 iMvCoord     = clamp(int32_t2(floor(uv * mvDepthLanef)), int32_t2(0), WarpedMotionQDataTP1Size() - int32_t2(1));
+    const int32_t2 motionSize = MvDepthLaneSize();
+    const int32_t2 iMvCoord  = clamp(int32_t2(floor(uv * float2(motionSize))), int32_t2(0), motionSize - 1);
 
     // Read Output parameters - bilinear upsampling is done here. The graph params/gate are on the
     // params lane (padded preprocess lane / 2), so crop display UV to the logical half-resolution

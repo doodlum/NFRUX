@@ -3,6 +3,7 @@
 
 #include "log.h"
 #include "nfrux_shaders.h"
+#include "rungs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -163,8 +164,12 @@ struct Interpolator::Impl
     float    lastVP[16] = {};
     PassPtr  downOf, downAll, downColour;
     // [0] one timestep, [1] a batch's timesteps in one dispatch (the shaders' ...Batch variants)
+    bool sharedWarp = false;
     PassPtr  initWarp[2], warp[2], warpTm1[2], fillTm1[2], preprocess[2], inpaintSeed[2], inpaintMip[2], inpaint[2], post[2], postHistory[2];
     PassPtr  mvHints, pyramidP, flowWarp, match, bilateral;
+    PassPtr  depthOffsetPass;
+    Tex      depthOffsets[2];                  // pairs with the raw depth history
+    bool     depthOffsetsReady[2] = {};
     Tex      dynMask[2], depthTm1[2], colorTm1[2], prep[2], reducedMotion, ofColour;
     Tex      computedMv, flow, pyramid[2], fWarp, fMatch, fSub, fFlow;
     bool     pyramidValid = false;
@@ -219,7 +224,36 @@ bool Interpolator::Impl::Create(std::string* error)
     case Format::RGBA16Float: NFRUX_LANE(Rgba16f) break;
     default: return fail("unsupported output format");
     }
-    NFRUX_PASS2(warp, kFiWarpFlow) NFRUX_PASS2(warpTm1, kFiWarpFlowTm1) NFRUX_PASS2(fillTm1, kFiFillHolesTm1) NFRUX_PASS2(preprocess, kFiPreprocess)
+    const Gpu gpu = GpuOf(dev.caps(), false);
+    sharedWarp = dev.caps().shaderModel != 0 && IsSteamDeckGpu(gpu.vendorId == 0x1002 ? gpu.deviceId : 0, gpu.name);
+    NFRUX_PASS(warp[0], kFiWarpFlow)
+    if (sharedWarp)
+    {
+        NFRUX_PASS(warp[1], kFiWarpFlowShared)
+    }
+    else
+    {
+        NFRUX_PASS(warp[1], kFiWarpFlowBatch)
+    }
+    NFRUX_PASS2(warpTm1, kFiWarpFlowTm1) NFRUX_PASS2(fillTm1, kFiFillHolesTm1)
+    NFRUX_PASS(preprocess[0], kFiPreprocess)
+    if (sharedWarp)
+    {
+        PassPtr cached;
+        if (MakePass(depthOffsetPass, shaders::kDepthWinners, shaders::kDepthWinnersInv) &&
+            MakePass(cached, shaders::kFiPreprocessCachedBatch, shaders::kFiPreprocessCachedBatchInv))
+        {
+            for (auto& t : depthOffsets)
+                t = dev.CreateTexture(Format::R8Unorm, mvLane.width, mvLane.height);
+            if (depthOffsets[0] && depthOffsets[1]) preprocess[1] = std::move(cached);
+        }
+        if (!preprocess[1])
+        {
+            depthOffsetPass.reset();
+            for (auto& t : depthOffsets) t.reset();
+        }
+    }
+    if (!preprocess[1]) { NFRUX_PASS(preprocess[1], kFiPreprocessBatch) }
     NFRUX_PASS2(inpaintSeed, kFiInpaintSeed) NFRUX_PASS2(inpaintMip, kFiInpaintMip) NFRUX_PASS2(inpaint, kFiInpaint)
     switch (s.outputFormat)
     {
@@ -424,6 +458,7 @@ bool Interpolator::Impl::Frame(const FrameInputs& in, uint32_t count, uint32_t t
     memcpy(lastVP, in.viewProjection, sizeof(lastVP));
 
     const Texture &dynTm1 = *dynMask[dynCur ^ 1], &dynTp1 = *dynMask[dynCur], &dTm1 = *depthTm1[depthCur], &dNext = *depthTm1[depthCur ^ 1];
+    depthOffsetsReady[depthCur ^ 1] = false;
     const Texture &prepP1 = down ? *prep[prepCur] : color, &prepM1 = down ? *prep[prepCur ^ 1] : prev;
     const Texture &warpDepth = allInput ? dNext : depth, &warpMotion = allInput ? *reducedMotion : mv;
     const uint32_t lx = Groups(mvLane.width, kFiGroup), ly = Groups(mvLane.height, kFiGroup);
@@ -470,7 +505,7 @@ bool Interpolator::Impl::Frame(const FrameInputs& in, uint32_t count, uint32_t t
         b << Bind::Tex(0, warpMotion) << Bind::Tex(1, warpDepth) << Bind::Tex(2, dTm1) << Bind::Tex(3, dynTm1) << Bind::Tex(4, dynTp1) << Bind::Tex(8, dNext)
           << Bind::Data(9, &k, sizeof(k));
         slots(b, 5, tex(&Out::qMotionTp1));
-        if (!warp[batch]->Dispatch(b.b, b.n, lx, ly, count)) return false;
+        if (!warp[batch]->Dispatch(b.b, b.n, lx, ly, sharedWarp ? 1 : count)) return false;
     }
     for (int32_t l = 2; l < 6; ++l) if (!Pyramid(flowColour, l)) return false;
     if (!Match(reset)) return false;
@@ -497,6 +532,18 @@ bool Interpolator::Impl::Frame(const FrameInputs& in, uint32_t count, uint32_t t
     {
         Binds b;
         b << Bind::Tex(2, prepM1) << Bind::Tex(3, prepP1) << Bind::Tex(4, dNext) << Bind::Tex(5, dTm1) << Bind::Data(9, &k, sizeof(k));
+        if (batch && depthOffsetPass)
+        {
+            // The previous frame already has offsets if it also used the batched path.
+            for (uint32_t slot = 0; slot < 2; ++slot)
+            {
+                if (depthOffsetsReady[slot]) continue;
+                const Bind d[] = {Bind::Tex(0, *depthTm1[slot]), Bind::Tex(1, *depthOffsets[slot])};
+                if (!depthOffsetPass->Dispatch(d, 2, Groups(mvLane.width, 16), Groups(mvLane.height, 8))) return false;
+                depthOffsetsReady[slot] = true;
+            }
+            b << Bind::Tex(6, *depthOffsets[depthCur]) << Bind::Tex(7, *depthOffsets[depthCur ^ 1]);
+        }
         slots(b, 0, tex(&Out::qMotionTp1)), slots(b, 1, tex(&Out::filledFlowTm1)), slots(b, 10, tex(&Out::seed));
         slots(b, 8, [this](uint32_t i) { return Bind::Buf(0, *outs[i].net->input); });
         if (!preprocess[batch]->Dispatch(b.b, b.n, Groups(graph.width, 16), Groups(graph.height, 16), count)) return false;

@@ -51,12 +51,14 @@ there. Not for games with anti-cheat.
 | `[General] MaxMultiplier` | 2-6: the highest multiplier offered to the game |
 | `[General] Log` | 1: write `nfrux.log` beside the DLL (attach it to bug reports) |
 | `[D3D12] Network`, `[Vulkan] Network` | `auto`, or force a path: `cuda`, `coopmat` (Vulkan), `dot4`, `scalar` |
+| `[D3D12] VulkanInterop` | `auto` and `0` select native D3D12. Use `1` to enable Vulkan interop on a compatible vkd3d-proton device. |
 | `[Vulkan] FullBarriers` | 1: stricter GPU synchronisation, if you see flicker or corruption |
 
 ## Requirements
 
 - Windows 10 or 11, x64.
-- D3D12: shader model 6.0; 6.4 for dot4.
+- D3D12 requires shader model 6.0. Packed dot products require 6.4, and the wave32 kernel requires 6.6 and 32-lane wave support.
+- vkd3d-proton interop uses the existing Vulkan device and command list. It requires Vulkan 1.3, synchronization2, timeline semaphores, buffer device addresses, and integer dot products.
 - Vulkan: 1.2, through a game that uses Streamline (all the routes above).
 - CUDA paths: an NVIDIA RTX GPU and a current driver.
 - Back buffers: 8-bit or 10-bit (RGB10A2) colour.

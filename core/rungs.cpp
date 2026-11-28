@@ -100,6 +100,13 @@ bool RungFromName(const char* s, Rung* r, int* variant)
 }
 std::string RungLabel(Rung r, int variant) { return variant ? std::string(RungName(r)) + "/" + std::to_string(variant) : RungName(r); }
 
+bool IsSteamDeckGpu(uint32_t amdDeviceId, std::string_view name)
+{
+    // Proton can replace the reported PCI IDs to expose DLSS in the game.
+    return amdDeviceId == 0x163f || amdDeviceId == 0x1435 || name.find("VANGOGH") != std::string_view::npos ||
+           name.find("AMD Custom GPU 0932") != std::string_view::npos || name.find("AMD Custom GPU 0405") != std::string_view::npos;
+}
+
 Gpu GpuOf(const Caps& c, bool vulkan)
 {
     Gpu g;

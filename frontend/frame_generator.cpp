@@ -522,7 +522,8 @@ bool FrameGenerator::Evaluate(void* commands, const EvalInputs& in)
         static uint32_t logged = 0;
         if (in.count != logged) Log("%u generated frame(s) per rendered frame", in.count), logged = in.count;
     }
-    Texture *pBack = m_dev.Wrap(in.back, false), *pOut = m_dev.Wrap(in.output, true);
+    const bool copyOnly = in.index > 1;
+    Texture *pBack = m_dev.Wrap(in.back, false, copyOnly), *pOut = m_dev.Wrap(in.output, true, copyOnly);
     if (!pBack || !pOut)
     {
         recording.End();
@@ -548,9 +549,9 @@ bool FrameGenerator::Evaluate(void* commands, const EvalInputs& in)
     };
     if (!(generated && k == 0 && m_direct)) put(made, out, in.outRect);  // frame 1 may be there already (Generate)
     if (in.outputReal && in.outputReal.handle != in.back.handle)
-        if (Texture* real = m_dev.Wrap(in.outputReal, true))
+        if (Texture* real = m_dev.Wrap(in.outputReal, true, copyOnly))
             put(back, *real, in.realRect);
-    if (in.disable && in.index <= 1) m_dev.WriteWord(in.disable, m_ready ? 0u : 1u);
+    if (in.disable && in.index <= 1) m_dev.WriteWord(in.disable, m_ready ? 0u : 1u, in.disableOffset);
     if (dumpAt >= 0 && rendered >= dumpAt && rendered < dumpAt + dumpFrames)
     {
         auto add = [&](const std::string& what, const Texture& t) {

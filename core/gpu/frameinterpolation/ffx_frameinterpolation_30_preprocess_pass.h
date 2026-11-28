@@ -130,8 +130,9 @@ FFX_MIN16_F Count4(bvec4 b) { return FFX_MIN16_F(uint32_t(b.x) + uint32_t(b.y) +
 bvec4 And4(bvec4 a, bvec4 b) { return bvec4(a.x && b.x, a.y && b.y, a.z && b.z, a.w && b.w); }
 FFX_MIN16_F2 LoadMotionAndHoleEdgeDetect(int32_t2 pixel, out FFX_MIN16_F hole_edge_mask, out bool dynamic_oob_hole)
 {
-    // The eight around it: two gathers (at the pixel's opposite corners) and the two corners they miss. Pixels off the lane do not count.
-    const int32_t2 size   = WarpedMotionQDataTP1Size();
+    // The packed motion texture has the motion/depth lane extent. The two
+    // gathers leave two corners to fetch separately. Pixels off the lane do not count.
+    const int32_t2 size   = MvDepthLaneSize();
     const bvec4    side   = bvec4(greaterThan(pixel, int32_t2(0)), lessThan(pixel + 1, size));  // left, up, right, down
     const bvec4    corner = bvec4(side.x && side.y, side.z && side.w, side.x && side.w, side.z && side.y);
     uvec4    ga, gd;
@@ -144,6 +145,28 @@ FFX_MIN16_F2 LoadMotionAndHoleEdgeDetect(int32_t2 pixel, out FFX_MIN16_F hole_ed
     return MotionFromQMVD(centre, dynamic_oob_hole);
 }
 
+#if NFRUX_DEPTH_WINNERS
+layout(set = 0, binding = 6) uniform texture2D previousDepthOffsets;
+layout(set = 0, binding = 7) uniform texture2D currentDepthOffsets;
+
+int32_t2 LoadClosestPosition(highp texture2D offsets, int32_t2 position, int32_t2 size, FFX_MIN16_F mask)
+{
+    position = clamp(position, int32_t2(0), size - 1);
+    if (mask > FFX_MIN16_F(0.0f)) return position;
+    const uint code = uint(255.0f * texelFetch(offsets, position, 0).x + 0.5f);
+    return position + int32_t2(code & 3u, (code >> 2) & 3u) - 1;
+}
+float LoadDilatedDepthTm1(int32_t2 pos, int32_t2 size, FFX_MIN16_F mask, out int32_t2 selected)
+{
+    selected = LoadClosestPosition(previousDepthOffsets, pos, size, mask);
+    return texelFetch(r_depth_tm1, selected, 0).x;
+}
+float LoadDilatedDepthTp1(int32_t2 pos, int32_t2 size, FFX_MIN16_F mask, out int32_t2 selected)
+{
+    selected = LoadClosestPosition(currentDepthOffsets, pos, size, mask);
+    return texelFetch(r_depth_tm1_next, selected, 0).x;
+}
+#else
 // 3x3 min-depth dilation (selects the nearest surface within the neighbourhood). Skipped when masked
 // (double-disocclusion / hole edge). Returns the selected (dilated) sample position so the disocclusion
 // reprojection uses the representative surface.
@@ -153,7 +176,7 @@ float LoadDilatedDepthTm1(int32_t2 pos, int32_t2 depth_size, FFX_MIN16_F mask, o
     // over the on-screen ones: Arm's result, without a dependent load and wait per tap (22 full waits -> 8).
     const int32_t2 offsets[8] = {int32_t2(+1, +0), int32_t2(+0, +1), int32_t2(+0, -1), int32_t2(-1, +0),
                                  int32_t2(-1, +1), int32_t2(+1, +1), int32_t2(-1, -1), int32_t2(+1, -1)};
-    float best_depth = LoadInputDepthTm1Pixel(pos);
+    float best_depth = texelFetch(r_depth_tm1, clamp(pos, int32_t2(0), depth_size - 1), 0).x;
     selected_pos     = pos;
     if (mask > FFX_MIN16_F(0.0f))
         return best_depth;
@@ -165,7 +188,8 @@ float LoadDilatedDepthTm1(int32_t2 pos, int32_t2 depth_size, FFX_MIN16_F mask, o
     // The eight around it: two gathers (at the pixel's opposite corners) and the two corners they miss.
     const float4 ga = textureGather(sampler2D(r_depth_tm1, s_PointClamp), float2(pos) / float2(depth_size));
     const float4 gd = textureGather(sampler2D(r_depth_tm1, s_PointClamp), float2(pos + 1) / float2(depth_size));
-    const float  sd[8] = {gd.z, gd.x, ga.z, ga.x, LoadInputDepthTm1Pixel(int32_t2(lo.x, hi.y)), gd.y, ga.w, LoadInputDepthTm1Pixel(int32_t2(hi.x, lo.y))};
+    const float  sd[8] = {gd.z, gd.x, ga.z, ga.x, texelFetch(r_depth_tm1, int32_t2(lo.x, hi.y), 0).x,
+                          gd.y, ga.w, texelFetch(r_depth_tm1, int32_t2(hi.x, lo.y), 0).x};
     const bool   v[8]  = {vxp && vy0, vx0 && vyp, vx0 && vym, vxm && vy0, vxm && vyp, vxp && vyp, vxm && vym, vxp && vym};
     for (int32_t i = 0; i < 8; ++i)
     {
@@ -216,6 +240,8 @@ float LoadDilatedDepthTp1(int32_t2 pos, int32_t2 depth_size, FFX_MIN16_F mask, o
     }
     return best_depth;
 }
+
+#endif
 
 FfxInt32 ReflectPadIndex(FfxInt32 index, FfxInt32 size)
 {
@@ -274,15 +300,13 @@ void preprocess(int32_t2 input_pixel)
     float2 invPreprocess = MvDepthLaneSizeRcp();
     float2 uv            = (float2(output_pixel) + 0.5f) * invPreprocess;
 
-    int32_t2 iMvCoord = clamp(output_pixel, int32_t2(0), WarpedMotionQDataTP1Size() - int32_t2(1));
-
     //-------------------------------------------------------------------------
     // 2) Motion and OF sampling. Reprojection setup
     //-------------------------------------------------------------------------
     FFX_MIN16_F2 flow_t_f30_p1    = SampleWarpedFilledFlowTM1(uv);
     bool         dynamic_oob_hole = false;
     FFX_MIN16_F  hole_edge_mask   = FFX_MIN16_F(0.0f);
-    FFX_MIN16_F2 mv_t_f30_m1      = LoadMotionAndHoleEdgeDetect(iMvCoord, hole_edge_mask, dynamic_oob_hole);
+    FFX_MIN16_F2 mv_t_f30_m1      = LoadMotionAndHoleEdgeDetect(output_pixel, hole_edge_mask, dynamic_oob_hole);
 
     // Calculate warped game mv positions
     float  timestep = Timestep();
@@ -380,8 +404,7 @@ void preprocess(int32_t2 input_pixel)
     // 2) p1/m1 warps go oob
     // NOTE: Do not include 0x7FFFFFF values here, since they indicate dynamic oob holes that the network must learn to handle rather than inpainting.
     half        dd_mask        = half(double_oob_hole);
-    int32_t2    depth_tm1_size = int32_t2(DepthTm1Size());
-    int32_t2    depth_tp1_size = int32_t2(DepthTp1FeedbackSize());
+    const int32_t2 depth_size  = MvDepthLaneSize();  // both feedback depth textures use this extent
     FFX_MIN16_F depth_dil_mask = dd_mask + hole_edge_mask;
 
 #if FFX_ARM_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH
@@ -397,14 +420,14 @@ void preprocess(int32_t2 input_pixel)
     if (!uv_m1_mv_oob)
     {
         int32_t2 sel;
-        depth_m1_warp_t_mv = LoadDilatedDepthTm1(int32_t2(floor(uv_m1_mv * float2(depth_tm1_size))), depth_tm1_size, depth_dil_mask, sel);
-        uv_m1_depth        = (float2(sel) + 0.5f) / float2(depth_tm1_size);
+        depth_m1_warp_t_mv = LoadDilatedDepthTm1(int32_t2(floor(uv_m1_mv * float2(depth_size))), depth_size, depth_dil_mask, sel);
+        uv_m1_depth        = (float2(sel) + 0.5f) / float2(depth_size);
     }
     if (!uv_p1_mv_oob)
     {
         int32_t2 sel;
-        depth_p1_warp_t_mv = LoadDilatedDepthTp1(int32_t2(floor(uv_p1_mv * float2(depth_tp1_size))), depth_tp1_size, depth_dil_mask, sel);
-        uv_p1_depth        = (float2(sel) + 0.5f) / float2(depth_tp1_size);
+        depth_p1_warp_t_mv = LoadDilatedDepthTp1(int32_t2(floor(uv_p1_mv * float2(depth_size))), depth_size, depth_dil_mask, sel);
+        uv_p1_depth        = (float2(sel) + 0.5f) / float2(depth_size);
     }
 
     // Normalize Depth

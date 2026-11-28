@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nfrux
@@ -31,6 +32,7 @@ struct RungPlan
     const char*       quirk = nullptr;  // the quirk applied, if any
     bool              coopmatQuirk = false;  // cooperative matrices dropped or ranked below dot4 by a quirk
 };
+bool     IsSteamDeckGpu(uint32_t amdDeviceId, std::string_view name);
 Gpu      GpuOf(const Caps& caps, bool vulkan);
 RungPlan PlanFor(const Gpu& gpu);
 bool     Has(const RungPlan& p, Rung r);

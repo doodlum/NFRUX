@@ -682,3 +682,121 @@ every check; the automatic choice is cuda/0 on both APIs (its 2x rows and the fo
 Against the 2026-11-27 report (both rounds' changes): D3D12 auto 1080p 6x 2.66 -> 2.37 ms, 4K 6x 4.38 -> 3.82; Vulkan auto 1080p 6x
 3.00 -> 2.59, 4K 6x 5.27 -> 4.28; D3D12 dot4 1080p 6x 5.38 -> 3.57, 4K 6x 7.24 -> 4.98; Vulkan coopmat 1080p 6x 4.23 -> 3.88, dot4 tiled
 4.43 -> 3.99.
+## Steam Deck OLED D3D12 (2026-11-28)
+
+The NFRUX DLL can record straight into vkd3d-proton's Vulkan command buffer on the game's device. On Steam Deck it detects the adapter even when Proton reports an NVIDIA PCI ID. Its tiled integer network uses wave32 and writes the blend and gate outputs directly into their sampled textures.
+
+Native D3D12 has a separate SM 6.6 wave32 kernel with an 8×4 workgroup and two pixels per lane. It issues the load for the next input word before computing the current dot product. The scalar and standard dot4 paths are available on devices without the required wave support.
+
+The D3D12 NGX harness ran on Proton Experimental at 1280×800. With Vulkan interop disabled, stock and wave32 ran in A/B/B/A order. Values are the mean of the two per-run GPU medians in milliseconds.
+
+| Multiplier | Standard D3D12 dot4 | Tuned D3D12 wave32 | Reduction |
+|---|---:|---:|---:|
+| 2× | 6.46 | 5.42 | 16.0% |
+| 4× | 16.04 | 13.55 | 15.5% |
+
+Native wave32 matched the CPU reference at 64×64, 744×464 and 960×544 across 33 input cases. Vulkan interop's direct-output and buffer-copy paths produced byte-identical generated frames in the 4× replay.
+
+LEGO Batman ran under Proton 11.0 at 1280×800 in a 90 Hz Gamescope session. The verified 15-second camera pans gave 38.8 rendered FPS and 77.5 presented FPS for built-in NFRU at 2×, and 39.2 rendered FPS and 78.3 presented FPS for automatic NFRUX Vulkan interop. Both providers sustained about 90 presented FPS at 4×, where the display cap limits the comparison. An earlier 2× pair overlapped cross-build activity and was excluded.
+
+With interop disabled, a warmed in-game 2× pair gave 34.73 rendered FPS and 69.46 presented FPS for tuned native D3D12. Built-in NFRU gave 37.13 rendered FPS and 74.40 presented FPS in the same prefix. Native D3D12 sustained 89.86 presented FPS in the 4× run. Stock and tuned native D3D12 produced the same bytes for all 12 generated frames in the synthetic 4× replay.
+
+A follow-up native D3D12 profile at 864×544 put roughly 57% of the network time in five high-resolution convolutions. The wave32 kernel now loads four packed input words together on the compatible single-source layers, stores complete groups of 16 output channels together, and uses shorter integer operations for the common resize and requantization cases. Workgroup-local staging of the input patch was slower in the standalone benchmark.
+
+In the 1280×800 NGX harness, A/B/B/A runs with Vulkan interop disabled measured the following GPU times. NFRUX columns average two per-run medians. The NFRU column uses its own GPU timer.
+
+| Multiplier | Previous native wave32 | Vectorized native wave32 | Built-in NFRU |
+|---|---:|---:|---:|
+| 2× | 5.41 ms | 4.87 ms | 4.43 ms |
+| 4× | 13.65 ms | 11.95 ms | 10.56 ms |
+
+Native D3D12 conformance passed at all three tensor sizes. The updated and previous builds produced the same bytes for all 12 generated frames in the deterministic 4× replay. The forced-native LEGO Batman 2× run measured 37.26 rendered FPS between built-in NFRU runs at 37.06 and 38.06. At 4×, the native build ran at the 90 Hz presentation cap. The uncapped harness still shows a performance gap at both multipliers.
+
+The next native D3D12 pass specializes twice-scale nearest sampling with an offset of −1 to a shift. The wave32 convolution computes requantization in FP32 when the rounded result is unambiguous and uses the original integer calculation near rounding and overflow boundaries. The command list relies on implicit first-use promotion for internal convolution buffers and restores them to `COMMON` after recording.
+
+The 1280×800 Proton Experimental harness again ran NFRUX in A/B/B/A order with interop disabled. GPU times average two per-run medians for each NFRUX version. The built-in NFRU column uses that provider’s GPU timer.
+
+| Multiplier | Previous native NFRUX | Updated native NFRUX | Built-in NFRU |
+|---|---:|---:|---:|
+| 2× | 4.93 ms | 4.70 ms | 4.43 ms |
+| 4× | 11.99 ms | 11.32 ms | 10.55 ms |
+
+In the same harness, fence-synchronized wall times for built-in NFRU and updated native NFRUX were 5.27 and 5.43 ms at 2×, and 12.05 and 13.13 ms at 4×. Native D3D12 conformance passed all 33 CPU reference cases. The previous and updated native builds produced the same bytes for all 12 generated frames in the deterministic 4× replay.
+
+The LEGO Batman 4× comparison used a 144 Hz virtual Gamescope display to expose throughput beyond the Deck's 90 Hz panel limit. The packaged native D3D12 DLL measured 31.66 rendered FPS and 126.39 presented FPS. The two built-in NFRU controls measured 30.80–31.87 rendered FPS and 123.26–127.19 presented FPS. Each sample is a 15-second pan at 1280×800 through the same saved scene.
+
+The equivalent 2× comparison at 90 Hz measured 37.53 rendered FPS and 75.13 presented FPS for the packaged native D3D12 DLL. Built-in NFRU measured 36.66–37.53 rendered FPS and 73.40–75.06 presented FPS. One attempted native run missed the objective text needed by the original gameplay detector and was excluded. The retry verified the same scene and its gameplay HUD before recording.
+
+### Shared motion warping and direct texture output
+
+On the Deck’s native D3D12 path, multi-frame warping reuses depth dilation, camera reprojection and packed motion across timesteps. Each timestep still computes its own scatter locations and writes its own packed motion texture. The wave32 network skips per-tap bounds checks for workgroups entirely inside the input and writes blend and gate bytes to integer views of the sampled textures. Preprocessing takes motion and depth dimensions from the allocated lane instead of querying the textures.
+
+The forced-native 1280×800 harness ran the previous and updated NFRUX packages in A/B/B/A order. The NFRUX columns are averages of two per-run GPU medians. Built-in NFRU uses its own GPU timer.
+
+| Multiplier | Previous native NFRUX | Updated native NFRUX | Built-in NFRU |
+|---|---:|---:|---:|
+| 2× | 4.70 ms | 4.40 ms | 4.44 ms |
+| 4× | 11.34 ms | 10.44 ms | 10.54 ms |
+
+At 4× the motion warp dropped from 1.09 to 0.49 ms. All 33 D3D12 CPU reference cases passed. The previous and updated builds produced byte-identical results for 4 generated frames at 2×, 12 at 4× and 20 at 6×.
+
+With profiling disabled, the same fence-synchronized harness measured 5.14–5.15 ms for updated NFRUX versus 5.22–5.25 ms for built-in NFRU at 2×. At 4× it measured 12.01–12.04 ms versus 12.06–12.11 ms. An inverted-depth RGB10A2 test at 640×400 compared the D3D12 network’s direct texture and buffer-copy paths. Every saved intermediate and all nine generated frames matched byte for byte. Automatic vkd3d-proton interop passed a separate 4× smoke test through the same DLL.
+
+The new LEGO Batman runs used the same 1280×800 scene and warmed 15-second camera pan. At 2× and 90 Hz, native NFRUX measured 37.66 rendered and 75.26 presented FPS. Built-in NFRU measured 37.20 rendered and 74.40 presented FPS. At 4× and virtual 144 Hz, native NFRUX measured 31.60–31.73 rendered and 126.19–126.73 presented FPS. Built-in NFRU measured 32.07–32.13 rendered and 128.26–128.79 presented FPS in the two controls, run on opposite sides of the native trials. The measured in-game 4× difference remains despite the harness result.
+
+### Follow-up frame recording
+
+The NGX front end reads the image and subrect parameters needed by the second and later evaluates in a batch. Those copy-only evaluations skip image view creation and descriptor pool binding. Compute passes use indexed binding lookup to reduce CPU recording work on the first evaluate.
+
+The 1280×800 native D3D12 harness measured 0.67–0.68 ms of CPU recording at 4× with GPU profiling enabled, down from 0.80–0.81 ms for the previous NFRUX package in the same A/B/B/A run. With profiling disabled, both NFRUX runs recorded the 4× batch in 0.63 ms of CPU time. The NFRU controls took 0.63–0.66 ms.
+
+| Multiplier | Built-in NFRU, profiling off | Native NFRUX, profiling off |
+|---|---:|---:|
+| 2× | 5.27–5.28 ms | 5.14–5.16 ms |
+| 4× | 12.05–12.17 ms | 11.78–11.85 ms |
+
+The fence-synchronized timing includes every evaluate in the batch. Native D3D12 conformance passed, and the NGX harness passed 78 functional checks on each of D3D12 and Vulkan, including real-frame output, subrects, and index handling for missing batches. All 36 generated replay frames at 2×, 4×, and 6× matched the previous NFRUX package byte for byte. Automatic Vulkan interop passed its own smoke test.
+
+In the same LEGO Batman scene, the 90 Hz 2× pair measured 37.53 rendered and 75.06 presented FPS for native NFRUX, and 37.87 rendered and 75.73 presented FPS for NFRU. The virtual 144 Hz 4× native runs measured 31.13 and 31.93 rendered FPS, with 125.06 and 127.99 presented FPS. The NFRU controls measured 31.67 and 32.06 rendered FPS, with 126.66 and 127.98 presented FPS. The two 4× pairs ran in opposite order. Native NFRUX averaged 0.6% lower presented FPS across those runs.
+
+### Reuse depth dilation across timesteps
+
+The Deck's batched native D3D12 path caches the nearest-depth sample's offset in an 8-bit texture for each feedback depth image. Each timestep samples the same offset texture while retaining the original hole-edge and disocclusion rules. A steady-state frame computes the current texture's offsets and reuses the previous frame's. The single-timestep path uses the existing preprocessing shader.
+
+In the same 1280×800 A/B/B/A harness, normal 4× preprocessing took 1.63 ms of GPU time. Cached preprocessing took 1.46–1.48 ms, plus 0.07 ms for generating the offsets. With profiling off, the resulting frame batch took 11.76–11.93 ms versus 12.03–12.09 ms for built-in NFRU at 4×. At 2× it took 5.14–5.17 ms versus 5.25 ms. The 36 generated replay frames at 2×, 4× and 6× were byte-identical to the previous package, and the automatic interop smoke test passed.
+
+The packaged build passed 78 NGX functional checks on each API. In LEGO Batman at 2× and 90 Hz, native NFRUX measured 38.13 rendered and 76.33 presented FPS, versus NFRU's 37.67 rendered and 75.20 presented FPS. At 4× and virtual 144 Hz, native NFRUX measured 31.53–32.20 rendered and 126.13–128.79 presented FPS, versus NFRU's 32.33–32.40 rendered and 129.53–129.59 presented FPS. One control was excluded because the independent present counters disagreed and replaced with another run. The two valid native 4× runs averaged 1.6% lower presented FPS than the two valid controls.
+
+### Reuse native D3D12 pipelines
+
+The D3D12 device shares root signatures and compute pipelines across timestep graphs, keeping a pipeline bound while consecutive dispatches use it. Postprocessing takes motion bounds from the allocated lane and synchronizes the workgroup only for UI modes that read a shared block mask.
+
+In the native 1280×800 A/B/B/A harness, the 4× postprocess pass fell from 1.039–1.040 ms to 1.002–1.005 ms. The previous build recorded the 4× batch in 0.66–0.69 ms of CPU time and the new build recorded it in 0.64–0.66 ms. All 36 generated replay frames matched the prior DLL byte for byte. Functional coverage passed 78 checks on each API, including the UI alpha and UI layer paths. Standard dot4, scalar and wave32 each matched the CPU conformance reference across 33 cases.
+
+With profiling disabled, fence-synchronized wall times averaged 5.15 ms at 2× and 11.67 ms at 4× for native NFRUX. Built-in NFRU averaged 5.22 ms and 12.12 ms in the same harness. A separate smoke test confirmed that the same DLL still selects vkd3d-proton Vulkan interop automatically.
+
+Two experimental native wave32 convolutions reused neighboring lanes' input with shuffles. Both matched the reference outputs. At 864×544 the existing shader took 2.343–2.346 ms per network and the shuffle shaders took 2.370–2.410 ms, so the build keeps the existing convolution.
+
+In LEGO Batman on the Steam Deck OLED, the packaged DLL beat built-in NFRU with Vulkan interop disabled. These are warmed 15-second camera pans through the same save at 1280×800. The 4× pairs ran in opposite orders, and the independent present counters agreed on all six runs.
+
+| Multiplier and display rate | Native NFRUX presented FPS | Built-in NFRU presented FPS | Difference |
+|---|---:|---:|---:|
+| 2×, 90 Hz | 76.06 | 74.20 | +2.5% |
+| 4×, virtual 144 Hz | 125.59–129.86 | 123.66–125.06 | +2.7% by mean |
+
+The matched 2× and 4× game captures showed comparable scene detail and HUD clarity. Character poses vary between the independent playthroughs. These captures show representative views during the pan, and the deterministic harness separately verifies generated-frame output against the previous NFRUX DLL.
+
+### Steam Deck native D3D12 versus Vulkan interop
+
+Both paths used the same NFRUX DLL in LEGO Batman on the Steam Deck OLED. Each timed sample was a warmed 15-second camera pan through the same save at 1280×800. Each multiplier ran two pairs in opposite orders. Every run passed the independent present-counter checks, and the DLL logs confirmed the requested path throughout.
+
+| Multiplier and display rate | Native D3D12 presented FPS | Vulkan interop presented FPS | Native gain by mean |
+|---|---:|---:|---:|
+| 2×, 90 Hz | 76.80–77.19 | 72.93–76.19 | 3.3% |
+| 4×, virtual 144 Hz | 128.53–129.06 | 126.93–128.53 | 0.8% |
+
+The in-game captures show comparable scene detail and HUD clarity at both multipliers. The clips came from separate playthroughs of the same camera pan.
+
+Both paths passed 80 functional checks under Proton. With identical deterministic SDR and RGB10A2 PQ inputs, both 2× outputs and both 4× midpoint outputs were byte-identical. The four other 4× outputs differed by at most one code value on at most 0.011% of colour samples in any frame.
+
+Native D3D12 is the default for D3D12 callers. The rebuilt package selected native D3D12 in a separate, unforced 4× in-game run at 128.52 presented FPS. A smoke test confirmed that `VulkanInterop=1` keeps vkd3d-proton interop available.
