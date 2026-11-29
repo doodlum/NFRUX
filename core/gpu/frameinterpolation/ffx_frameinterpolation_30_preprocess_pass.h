@@ -84,8 +84,7 @@ void WriteToInputTensor(int32_t2     outputPixel,
                         float2       depth,
                         bool         colourBytes,
                         uint32_t     m1FlowBytes,
-                        uint32_t     p1FlowBytes,
-                        FFX_MIN16_F2 mv_t_f30_m1)
+                        uint32_t     p1FlowBytes)
 {
     InputTensorElement_t te;
 
@@ -102,11 +101,6 @@ void WriteToInputTensor(int32_t2     outputPixel,
         te.bM1OF_rgbP1OF = PackInt8(Quantize(FFX_MIN16_F4(rgb_m1_warp_t_flow.b, rgb_p1_warp_t_flow.rgb), QuantParamsSINT().xy));
     }
     te.depth_disMask = PackInt8(Quantize(FFX_MIN16_F4(depth, dis_mask), QuantParamsSINT().xy));
-    // The multi-frame graph's channels 16-19, as the SDK fork writes them (docs/NFRU/NFRU.md there).
-    const float t         = Timestep();
-    const float mv_pixels = length(float2(mv_t_f30_m1) * float2(MvDepthLaneSize()));
-    te.timestep_pad = PackInt8(Quantize(FFX_MIN16_F4(t, ffxSaturate(t * mv_pixels / 64.0f), ffxSaturate((1.0f - t) * mv_pixels / 64.0f), 0.0f),
-                                        QuantParamsSINT().xy));
 
     StoreInTensor(outputPixel, te);
 }
@@ -469,7 +463,7 @@ void preprocess(int32_t2 input_pixel)
     // 6) Write network tensor
     //-------------------------------------------------------------------------
     WriteToInputTensor(tensor_pixel, rgb_m1_warp_t_mv, rgb_p1_warp_t_mv, rgb_m1_warp_t_flow, rgb_p1_warp_t_flow, dis_mask, depth, colourBytes,
-                       m1FlowBytes, p1FlowBytes, mv_t_f30_m1);
+                       m1FlowBytes, p1FlowBytes);
 }
 
 #endif

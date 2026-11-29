@@ -1,4 +1,4 @@
-"""A3 / A14: NFRUX (the port, D3D12, shipped build) against the PyTorch pipeline with the same network and against Arm's NFRU v2, on
+"""A3 / A14: NFRUX (the port, D3D12, shipped build) against the PyTorch pipeline with the same network (TORCH_CKPT: another checkpoint) and against Arm's NFRU v2 without the prior, on
 held-out clips with true in-between frames. Runs in C:\\dev\\modelgym's venv; gym code is imported, not copied.
     python reference.py OUT_JSON [test dirs...]     SPDX-License-Identifier: MIT"""
 import json, os, random, subprocess, sys
@@ -14,7 +14,7 @@ from ng_model_gym.usecases.nfru_mfg.train_mfg import PairDataset, build_state, l
 
 PARITY = os.environ.get("PARITY", r"C:\dev\NFRUX\build\Release\parity.exe")
 API = os.environ.get("API", "d3d12")
-CKPT = {"torch": r"C:\dev\modelgym\output\nfru_mfg_v15\qatf\last.pt", "arm+prior": "arm", "arm": "arm"}  # arm: as released, no prior
+CKPT = {"torch": os.environ.get("TORCH_CKPT", "arm"), "arm": "arm"}  # torch: the shipped network (Arm's NFRU v2) with the timestep prior, as NFRUX runs it; arm: no prior
 PAIRS = int(os.environ.get("PAIRS", "4"))
 out = Path(sys.argv[1]); tmp = out.parent / "rec"; gen = out.parent / "gen"
 for d in (tmp, gen): d.mkdir(parents=True, exist_ok=True)

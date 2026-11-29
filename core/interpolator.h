@@ -1,5 +1,5 @@
 // Frame interpolation, ported from Arm's Neural Graphics SDK 1.1.1 (NFRU v2), on NFRUX's rhi with the
-// 20-channel multi-frame network. SPDX-License-Identifier: MIT
+// network on 16 input channels (Arm's NFRU v2). SPDX-License-Identifier: MIT
 #pragma once
 #include "rhi.h"
 

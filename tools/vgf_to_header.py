@@ -1,13 +1,14 @@
-"""Makes NFRUX's embedded-model headers (core/model/<name>_int8*.h) for a retrained NFRU-MFG VGF of the same shape,
-using the committed NFRU headers as the template (same graph interface; only the SPIR-V graph and the constant bytes change).
-   python vgf_to_nfrux_header.py VGF NAME OUT_DIR      e.g. ... output_tag0.tosa.vgf nfru_mfg_v15_int8 core/model
-Check: running it on the committed model's own VGF reproduces its headers byte for byte (verified for v1, 2026-11-27)."""
+"""Makes NFRUX's embedded-model headers (core/model/<name>*.h) for an NFRU VGF of the same shape as the committed one (Arm's
+NFRU v2, nfru_v2_0_0_int8), using the committed headers as the template (same graph interface; only the SPIR-V graph and the
+constant bytes change). The VGF's <stem>_metadata.json (else the one *_metadata.json beside it) is copied as <name>_metadata.json.
+   python vgf_to_header.py VGF NAME OUT_DIR      e.g. ... nfru_v2_int8.vgf nfru_v2_0_0_int8 core/model
+Check: running it on Arm's released nfru_v2_int8.vgf reproduces the committed headers byte for byte (2026-11-28)."""
 import re, subprocess, sys, tempfile, os
 from pathlib import Path
 
 vgf, name, out = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 TPL = Path(__file__).resolve().parents[1] / 'core' / 'model'
-OLD = next(p.stem for p in TPL.glob('nfru_mfg_v*_int8.h'))
+OLD = next(p.stem for p in TPL.glob('nfru*_int8.h'))
 DUMP = r'C:\dev\modelgym\venv\Scripts\vgf_dump.exe'
 tmp = Path(tempfile.mkdtemp())
 
@@ -43,7 +44,9 @@ assert sizes == old_sizes, ('constant sizes differ: not the same network shape',
 h = (TPL / f'{OLD}.h').read_text()
 for fn, t in ((f'{name}.h', h), (f'{name}_graph_0.h', g), (f'{name}_constants.h', c)):
     (out / fn).write_text(t.replace(OLD, name), newline='\n')
-meta = Path(vgf).parent / 'nfru_mfg_int8_metadata.json'
+meta = Path(vgf).with_name(Path(vgf).stem + '_metadata.json')
+if not meta.exists():  # the gym's export: one *_metadata.json beside the VGF
+    meta = next(iter(sorted(Path(vgf).parent.glob('*_metadata.json'))), meta)
 if meta.exists():
     (out / f'{name}_metadata.json').write_bytes(meta.read_bytes())
 print('wrote', out, 'graph', len(spv), 'bytes,', n, 'constants')

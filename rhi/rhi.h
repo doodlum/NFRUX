@@ -97,7 +97,7 @@ public:
     virtual bool Dispatch(const Bind* binds, uint32_t count, uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ = 1) = 0;
 };
 
-// The network at one size. Input: the 20-channel int8 tensor; outputs: the blend parameters (4 int8) and the gate (its int8
+// The network at one size. Input: the 16-channel int8 tensor; outputs: the blend parameters (4 int8) and the gate (its int8
 // in the first of 4), as textures the composite samples (RGBA8Snorm with R32_UINT views).
 class Network
 {

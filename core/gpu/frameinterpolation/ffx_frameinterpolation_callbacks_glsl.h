@@ -44,7 +44,6 @@ struct InputTensorElement_t
     uint32_t gbP1MV_rgM1OF;  // rgb_p1_warp_t_mv.gb, rgb_m1_warp_t_flow.rg
     uint32_t bM1OF_rgbP1OF;  // rgb_m1_warp_t_flow.b, rgb_p1_warp_t_flow.rgb
     uint32_t depth_disMask;  // depth_m1_warp_t_mv_norm, depth_p1_warp_t_mv_norm, dis_mask_m1, dis_mask_p1
-    uint32_t timestep_pad;   // t, t |mv| / 64, (1 - t) |mv| / 64, 0 (the multi-frame graph's)
 };
 uint32_t PackInt8(FfxInt32x4 v)
 {
@@ -960,9 +959,9 @@ NFRUX_SLOTS(NFRUX_WORDS, FFX_ARM_FRAMEINTERPOLATION_BIND_UAV_IN_TENSOR, rw_in_te
 
 void StoreInTensor(FFX_PARAMETER_IN FfxUInt32x2 coord, FFX_PARAMETER_IN InputTensorElement_t te)
 {
-    const FfxUInt32 idx = (coord.y * InputTensorSize().x + coord.x) * 5;
+    const FfxUInt32 idx = (coord.y * InputTensorSize().x + coord.x) * 4;
 #define F(t) { t.data[idx + 0] = te.rgbM1MV_rP1MV; t.data[idx + 1] = te.gbP1MV_rgM1OF; t.data[idx + 2] = te.bM1OF_rgbP1OF; \
-               t.data[idx + 3] = te.depth_disMask; t.data[idx + 4] = te.timestep_pad; return; }
+               t.data[idx + 3] = te.depth_disMask; return; }
     NFRUX_PICK(rw_in_tensor, F)
 #undef F
 }
