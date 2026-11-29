@@ -224,8 +224,9 @@ bool Interpolator::Impl::Create(std::string* error)
     case Format::RGBA16Float: NFRUX_LANE(Rgba16f) break;
     default: return fail("unsupported output format");
     }
-    const Gpu gpu = GpuOf(dev.caps(), false);
-    sharedWarp = dev.caps().shaderModel != 0 && IsSteamDeckGpu(gpu.vendorId == 0x1002 ? gpu.deviceId : 0, gpu.name);
+    // From 3x: the warp's timestep-free work (depth dilation, camera reprojection, packed motion) done once for the batch, and the
+    // preprocess's nearest-depth offsets cached per depth image (the same bytes; faster on the Steam Deck and the RTX 4070, both APIs).
+    sharedWarp = !EnvFlag("NFRUX_TEST_NO_SHARED_WARP", false);
     NFRUX_PASS(warp[0], kFiWarpFlow)
     if (sharedWarp)
     {
