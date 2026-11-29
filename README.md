@@ -3,7 +3,7 @@
 NFRUX is frame generation for games that support NVIDIA DLSS Frame Generation (DLSS-G). It is one DLL that answers where DLSS-G's
 `nvngx_dlssg.dll` would. The game, or OptiScaler, asks for DLSS-G and NFRUX makes the frames: 2x to 6x, on D3D12 and Vulkan.
 
-Each generated frame comes from a small int8 neural network, fine-tuned from Arm's NFRU v2, that blends motion-compensated candidates of the two
+Each generated frame comes from a small int8 neural network, Arm's NFRU v2 with its released weights (not fine-tuned), that blends motion-compensated candidates of the two
 rendered frames around it. The game's UI is kept out of the interpolation.
 
 NFRUX is an independent project, not affiliated with or endorsed by NVIDIA or Arm.
@@ -24,8 +24,8 @@ Cost on the RTX 4070, ms per rendered frame (headless harness, idle GPU; details
 
 | | 1080p 2x / 6x | 4K 2x / 6x |
 |---|---|---|
-| NFRUX, D3D12 | 0.77 / 2.35 | 1.17 / 3.81 |
-| NFRUX, Vulkan | 0.92 / 2.59 | 1.47 / 4.29 |
+| NFRUX, D3D12 | 0.74 / 2.20 | 1.16 / 3.57 |
+| NFRUX, Vulkan | 0.87 / 2.28 | 1.45 / 3.96 |
 | NVIDIA DLSS-G 310.9, D3D12 (2x only on RTX 40) | 1.76 / - | 3.63 / - |
 
 ## Install
@@ -99,5 +99,5 @@ are headless and need a GPU, except `rungs_test`. [docs/OPTIMISING.md](docs/OPTI
 
 ## Licence
 
-The code is MIT ([LICENSE](LICENSE)). The network weights are modified from Arm's NFRU v2 and are under the Arm AI Model Community License
+The code is MIT ([LICENSE](LICENSE)). The network weights are Arm's NFRU v2, as released, and are under the Arm AI Model Community License
 1.0, whose clause 4 (acceptable use) binds anyone who receives them. Third-party parts and their licences are in [THIRD_PARTY.md](THIRD_PARTY.md).

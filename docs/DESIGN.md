@@ -44,7 +44,7 @@ history before 1.0.
 | NGX ABI | earlier NGX work | MIT |
 | Loader | ours | MIT |
 | Tests | `tests/` (A1 from the SDK's runtime test; the rest ours); the sample's scripting patch is kept outside the repository (A4) | MIT |
-| Weights | `nfru_mfg_v15_int8` (2026-11-27: v15 QAT replaces the early v1 fine-tune; better LPIPS and sharper at 2x-6x on held-out sets and the sample recording, ~0.3 dB lower PSNR; RESULTS.md), derived from Arm's NFRU v2 | Arm AI Model Community License 1.0 (PRE-1154) |
+| Weights | `nfru_v2_0_0_int8`: Arm's NFRU v2 int8 as released, not fine-tuned (2026-11-29: replaces the v15 fine-tune, which made artefacts on moving shadows and objects that Arm's weights do not; RESULTS.md "Arm's NFRU v2 weights"). Earlier: v15 (2026-11-27), v1, v14 | Arm AI Model Community License 1.0 (PRE-1154) |
 | NVAPI, CUDA functions | declared by us for the few entry points used, loaded dynamically | checked in M0, in THIRD_PARTY.md |
 | OptiScaler, dlssg-to-fsr3 | GPL-3.0: interface facts only | - |
 
@@ -59,7 +59,7 @@ own t, the last slots (k > 5, shown just before the real frame) are the back buf
 and the host allow on a given GPU is theirs; A4 records it.
 
 Per rendered frame: luma pyramid, hints (camera reprojection of the previous depth, as the SDK; no
-scattered game vectors: measured no gain), optical flow once, reduction to the motion lane (<= 540 rows). Per generated frame: warps, hole fill, 20-channel
+scattered game vectors: measured no gain), optical flow once, reduction to the motion lane (<= 540 rows). Per generated frame: warps, hole fill, 16-channel
 tensor, network, inpainting, composite. A batch runs stage by stage; from 3x each stage after the flow is one dispatch for all
 its timesteps (z = timestep, the shaders' `...Batch` variants, `NFRUX_BATCH`): a resource of each timestep's own is bound once a
 timestep, at its binding + 16 x timestep, and picked by the workgroup's z; timesteps 1-4 are in the constants; the warp's
@@ -67,8 +67,11 @@ timestep-free outputs and the colour history are stored by timestep 0. 2x keeps 
 picking cost the 1080p preprocess 0.052 -> 0.059 ms on the RTX 4070). The networks run as one batch (CUDA: one launch a layer; D3D12 dot4 /
 integers and Vulkan: layer by layer, each layer's barriers for all of them at once).
 
-The graph is v1 (v14's inputs): channels 16-19 are t, t|mv|/64, (1-t)|mv|/64, 0; 17-18 are clamped to 0..1 (saturate). All quantisation constants are
-`nfru_mfg_v15_int8_metadata.json`'s, written in `interpolator.cpp` (checked end to end by A3; v15: input 0.003921569 / -128 (SNORM 0.4980392 / -1.00787), params 0.3125911 / 86 (SNORM 39.699 / 0.67717), gate 0.003921557 / -128; earlier v1: input 0.003921557 / -128 (SNORM 0.4980377 / -1.00787), params 0.2640706 / 89, gate 0.003921557 / -128; v2's and v14's input scale 1/255 are not used: corrected 2026-11-26 after review).
+The graph is Arm's NFRU v2: 16 input channels (colour warped by the vectors and by the flow from both frames, both warped depths, both disocclusion masks), 16 bytes a pixel; the
+timestep enters only through the warps and the composite's timestep prior (softmax weights [1 - t, t, 1 - t, t] on the blend logits, `50_postprocess`, at every multiplier;
+uniform at 2x). The fine-tunes before 2026-11-29 took 20 channels (16-19: t, t|mv|/64, (1-t)|mv|/64, 0). All quantisation constants are
+`nfru_v2_0_0_int8_metadata.json`'s (Arm's), written in `interpolator.cpp` (checked end to end by A3): input 0.003921569 / -128 (SNORM 0.4980392 / -1.00787), params 0.4059530 / 80
+(SNORM 51.556 / 0.62992), gate 0.003921569 / -128 (SNORM 0.4980392 / -1.00787). Earlier, v15: params 0.3125911 / 86, gate 0.003921557 / -128; v1: input 0.003921557 / -128, params 0.2640706 / 89.
 
 Flow at more than 1080 display rows: the SDK's colour reduction pass (01) gets an entry point and the flow, hints, flow scale
 and `_OfInputSizeRcp` use the reduced size (aspect kept, 1080 rows), as the SDK does. Sizes to 8K.
@@ -177,7 +180,7 @@ A minimal-host test is A10.
 Static linking of d3d12 and vulkan-1 is replaced by delay-load: a game on one API never loads the other.
 **D2. Exact integer network.** Every path gives the CPU reference's bytes. Cooperative matrix is int8, fp16 or bf16: the float forms hold every int8 value and
 x - zero point exactly, and their float32 sums are the same integers while every partial sum is below 2^24. The bound (per output channel, max
-|x - zp| * sum |w| + |bias|) is computed from the weights when a network is made: 7,021,312 of 16,777,216 for this one; at 2^24 or more the float forms are not
+|x - zp| * sum |w| + |bias|) is computed from the weights when a network is made: 5,164,049 of 16,777,216 for this one (Arm's v2; v15 7,021,312); at 2^24 or more the float forms are not
 used. A prefix of a sum is at most the sum of absolute values, so partial sums are covered. Order when a float form is refused or fails its self-check: int8, dot4, integer. fp16 is first on NVIDIA (20% faster than int8 on the RTX 4070), int8 elsewhere. bf16 is reached only where it is known to be enabled
 (NFRUX_SetVulkanFeatures in the tests; the loader does not enable it, so `coopmat_bf16` there falls back). D3D12 rescale uses a 32x32 -> 64 multiply from 16-bit halves, so Int64ShaderOps is not needed. Float
 requantisation is off. `conv2d.hlsl` implements a restricted layer class (rescale input zero point 0, single rounding,
@@ -389,7 +392,7 @@ RGB10A2; normal and inverted depth; odd sizes.
 | A1 | `ml_conformance_d3d12`, `ml_conformance_vulkan`: each rung vs CPU reference graph outputs; sizes 64x64, 744x464, 960x544 on D3D12; random seeds, all -128, all 127, alternating, and on Vulkan inputs with the signs of the first layer's weights; the 2^24 bound (D2); the tensor-core names | 0 differing bytes |
 | A2a | `parity --strict`, strict build: synthetic scenes (1080p, 4K, 8K, ultra-wide, odd; RGBA8, BGRA8, RGB10A2; both depths) and 64-frame recordings, 2x / 4x / 6x; exit code | 0 differing bytes in every output and intermediate |
 | A2b | `parity`, shipped build, the same | PSNR >= 60 dB, >= 99.9% of values within 1 code, <= 0.01% off by more than 3 (RGB10A2 by 10-bit code); exit code |
-| A3 | `tests/quality_reference.py`: port with v1 int8 vs the torch v1 int8 pipeline (`eval_mfg` pipeline, `C:\dev\modelgym\output\nfru_mfg\qat1\last.pt`, same clips, 8-bit colour and half-float vectors for both) | PSNR against the true frames within 0.2 dB of torch per multiplier |
+| A3 | `tests/quality_reference.py`: the port with the shipped network (Arm's NFRU v2 int8, with the timestep prior) vs the same network in the torch pipeline (`eval_mfg` pipeline, checkpoint `arm`, the prior on; same clips, 8-bit colour and half-float vectors for both); until 2026-11-29 the fine-tunes v1 / v15 against their own checkpoints | PSNR against the true frames within 0.2 dB of torch per multiplier |
 | A4 | Sample, D3D12 and Vulkan, scripting patch: 2x and the maximum granted, 1920x1080, 5 min each on release DLLs; 60 s with D3D12 debug layer + GPU validation / Vulkan validation + sync | no crash; 0 messages naming NFRUX objects or thrown inside its recordings; `numFramesActuallyPresented` = n + 1 for >= 95% of states logged; OutputReal written every evaluate; dumped generated frames lie between neighbours (mean luma distance to both <= distance between them + 2 codes, >= 99% of frames) |
 | A5 | Sample with fixed timestep, scripted camera, DLSS off: dump 64 frames on both APIs (HUD-less colour); replay each dump on both APIs | replay meets A2a (strict) and A2b (shipped); live: generated PSNR between the APIs no more than 1 dB below their inputs' PSNR (the absolute 35 dB of earlier revisions is dropped: the sample's own renderers differ by 31.4 dB, so it measured them, not NFRUX); image pairs kept |
 | A6 | Route a (release 0.9.5, ini lines recorded) with the sample, D3D12 and Vulkan; route b on Vulkan | a: DLL loaded, >= 1000 evaluates, 2x presented, per API; b: more than 2x presented |
@@ -400,7 +403,7 @@ RGB10A2; normal and inverted depth; odd sizes.
 | A11 | Import table and API call check: the DLL opens no shared handles and loads no other graphics API's DLL at run time (both are delay-loaded) (nvapi, nvcuda exempt on their rungs) in each mode | pass |
 | A12 | Optical flow hardware vs block match: true-frame PSNR on `test_bal`, `test_new` and cost, offline | recorded; delivered only within 0.05 dB (it is not) |
 | A13 | Licensing: THIRD_PARTY.md, model license shipped, changes stated | recorded |
-| A14 | Quality: LPIPS (alex) and PSNR vs true frames, 2x-6x, NFRUX vs Arm NFRU v2 (as released, and with NFRUX's timestep prior), held-out clips, `tests/quality_reference.py`; and a crop sheet looked at | recorded; mean LPIPS not above Arm's at any multiplier (PSNR recorded only: it rewards blending candidates, which looks soft; changed 2026-11-26 after review). v1: fails at 2x and 4x (RESULTS), open until a model that passes replaces it. A replacement is judged on test_new and test_bal, on LPIPS and PSNR both (neither worse than Arm's at any multiplier) and on the crop sheet, so the bar is not fitted to one model. Release gate: no package is handed out until A14 passes, or the project accepts the shipped weights knowing they fail it; A4 long runs are repeated on that candidate |
+| A14 | Quality: LPIPS (alex) and PSNR vs true frames, 2x-6x, NFRUX vs Arm NFRU v2 (as released, and with NFRUX's timestep prior), held-out clips, `tests/quality_reference.py`; and a crop sheet looked at | recorded; mean LPIPS not above Arm's at any multiplier (PSNR recorded only: it rewards blending candidates, which looks soft; changed 2026-11-26 after review). v1: failed at 2x and 4x. Since 2026-11-29 the shipped weights are Arm's own: met (RESULTS, "Arm's NFRU v2 weights"). A replacement is judged on test_new and test_bal, on LPIPS and PSNR both (neither worse than Arm's at any multiplier) and on the crop sheet, so the bar is not fitted to one model. Release gate: no package is handed out until A14 passes, or the project accepts the shipped weights knowing they fail it; A4 long runs are repeated on that candidate |
 | A15 | `package` target: its files listed; the DLL's imports; every license text THIRD_PARTY.md names is in it; no file name or text of a source project (search); installed and removed by one file copy as dbghelp.dll and as version.dll | as R9 |
 
 Why these numbers: a uniform 1-code error everywhere is 48 dB, 1 code on 6% of channels is 60 dB. 0.2 dB is the run-to-run noise of the training evals.

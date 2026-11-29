@@ -1,5 +1,18 @@
 # Release notes
 
+## Unreleased
+
+- **Network: Arm's NFRU v2 weights**, as Arm released them, in place of the NFRU v15 fine-tune. v15 made visible artefacts on moving
+  shadows and moving objects that Arm's weights do not. The timestep prior NFRUX applies in the composite stays, at every multiplier.
+- **Smaller network input**: Arm's 16 channels a pixel instead of v15's 20, so the preprocess writes 20% fewer bytes and the first layer
+  reads 20% fewer. With the Steam Deck changes, on an RTX 4070, ms per rendered frame, 0.0.2 / now: D3D12 1080p 2x 0.81 / 0.74,
+  6x 2.43 / 2.20, 4K 6x 3.90 / 3.57; Vulkan 1080p 2x 0.93 / 0.87, 6x 2.75 / 2.28, 4K 6x 4.54 / 3.96 (docs/RESULTS.md).
+- **Steam Deck**: a wave32 D3D12 kernel for the network (shader model 6.6), shared warping and depth dilation across a batch's frames,
+  direct writes of the network's outputs into the textures the composite reads, cheaper recording, and optional recording into
+  vkd3d-proton's Vulkan command list (`[D3D12] VulkanInterop=1`; native D3D12 is the default). Other GPUs with 32-lane waves time the
+  wave32 kernel against the standard one at first start.
+- Every path still gives the same image as every other.
+
 ## 0.0.2
 
 - **Faster frames on both APIs**, the same image (every path still gives the same bytes). On an RTX 4070, ms per rendered frame, before / after:

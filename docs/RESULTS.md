@@ -800,3 +800,79 @@ The in-game captures show comparable scene detail and HUD clarity at both multip
 Both paths passed 80 functional checks under Proton. With identical deterministic SDR and RGB10A2 PQ inputs, both 2× outputs and both 4× midpoint outputs were byte-identical. The four other 4× outputs differed by at most one code value on at most 0.011% of colour samples in any frame.
 
 Native D3D12 is the default for D3D12 callers. The rebuilt package selected native D3D12 in a separate, unforced 4× in-game run at 128.52 presented FPS. A smoke test confirmed that `VulkanInterop=1` keeps vkd3d-proton interop available.
+
+# Arm's NFRU v2 weights, 16 input channels (2026-11-29, RTX 4070; 42bda68 on 2412568, shipped and strict builds)
+
+The shipped network is now Arm's NFRU v2 int8 as released (`core/model/nfru_v2_0_0_int8*`, generated from Arm's `nfru_v2_int8.vgf`
+by `tools/vgf_to_header.py`, graph and constants byte for byte), with its own metadata, replacing the v15 fine-tune. Why: in owner
+testing v15 made major artefacts on moving shadows and moving objects that Arm's weights do not make. The timestep prior stays (the
+composite's softmax weights [1 - t, t, 1 - t, t], `50_postprocess`, at every multiplier), as in the torch "Arm with prior" reference.
+The input is Arm's: 16 channels, 16 bytes a pixel. The preprocess no longer computes or stores v15's channels 16-19 (t, t|mv|/64,
+(1-t)|mv|/64, 0); layer 0 reads 16 channels on every rung. Arm's graph rescales per tensor in every layer, so the D3D12 kernel list
+(`build_shaders.py` LAYERS, now printed by `model_layers`) is its 13 shapes; the wave32 kernels, the resize-by-2 and the image-output
+variants derive from it. Largest partial sum (D2) 5,164,049 of 2^24.
+
+Weights scorecard (before the switch, a 20-channel build of Arm's weights with zero weights on channels 16-19 against v15, on the sample
+recording decimated to 2x-6x with the true frames between, PSNR / LPIPS / sharpness against the truth, 1 = as sharp):
+
+| DLL replays | Arm | v15 |
+|---|---|---|
+| 2x (54 frames) | 27.45 / .0803 / 0.762 | 27.21 / .0741 / 0.792 |
+| 3x (100) | 26.54 / .0841 / 0.767 | 26.31 / .0793 / 0.797 |
+| 4x (138) | 25.86 / .0905 / 0.769 | 25.67 / .0852 / 0.798 |
+| 6x (190) | 25.05 / .0995 / 0.773 | 24.89 / .0943 / 0.803 |
+
+v15 is sharper and has lower LPIPS everywhere; Arm has higher PSNR (0.16-0.23 dB) and lower gradient error at every multiplier, and
+on the held-out clips in PyTorch (test_new, test_bal) higher PSNR at 2x and 4x (0.13-0.43 dB) with v15's LPIPS lead under 0.004
+except test_bal 6x (.0632 / .0554). Neither metric sees the moving-shadow artefacts the owner found in v15.
+
+Correctness, this commit:
+
+| Gate | Shipped | Strict |
+|---|---|---|
+| ml_conformance_d3d12 (CUDA rows / tiled, dot4, dot4 wave32, int32; 64x64, 744x464, 960x544) | exact | exact |
+| ml_conformance_vulkan (CUDA, coopmat int8 / fp16 / bf16, dot4 tiled, dot4, scalar) | exact | exact |
+| parity (D3D12 against Vulkan) | worst 100.37 dB | 0 differing bytes, every output and intermediate |
+| parity, Steam Deck paths forced (`IsSteamDeckGpu` true in a test-only build: shared warping, cached depth offsets; wave32 and direct blend / gate textures where chosen) | worst 100.37 dB | 0 differing bytes |
+| ngx_harness, both APIs: default; D3D12 dot4 (`NFRUX_TEST_D3D12_DOT4` 0 and 1), scalar; Vulkan dot4, scalar, coopmat | 78/78 each | 78/78 each (default, D3D12 dot4 0 / 1) |
+| ngx_harness, Deck paths forced: both APIs; D3D12 wave32 with direct textures; Vulkan dot4 tiled with direct params | 78/78 each | 78/78 (both APIs) |
+| rungs_test | passed | passed |
+
+D3D12 coopmat forced fails 14 of 78 harness checks, as with v0.0.2 (D3D12 has no cooperative-matrix path; known, unchanged).
+Zero channels add nothing: the same tree built with 20 input channels (v15's preprocess, Arm's layer 0 padded with zero weights)
+gives the same bytes: the 15 decimated sample recordings (2x-6x) replayed by both on D3D12, 582 generated frames, 0 differing. (The scorecard's
+own 20-channel DLL predates the batched passes and the Steam Deck merge, so its replays are not comparable byte for byte.)
+
+A3 (`tests/quality_reference.py`, test_new, 4 pairs a clip, D3D12 shipped build; torch = Arm's weights with the prior):
+
+| | 2x | 3x | 4x | 5x | 6x |
+|---|---|---|---|---|---|
+| NFRUX PSNR / LPIPS | 38.17 / .0393 | 38.64 / .0322 | 40.55 / .0372 | 33.83 / .0589 | 36.84 / .0371 |
+| torch, Arm with prior | 38.05 / .0395 | 38.94 / .0320 | 40.56 / .0368 | 33.75 / .0589 | 36.76 / .0371 |
+| Arm as released (no prior) | 38.05 / .0395 | 38.79 / .0328 | 40.52 / .0374 | 33.44 / .0637 | 36.52 / .0387 |
+| gap to torch | +0.12 | **-0.30** | -0.01 | +0.08 | +0.08 |
+
+A3 is met at 2x, 4x, 5x and 6x and **missed at 3x** (-0.30 dB, limit 0.2). The 3x deficit is one near-static clip, race_spaceship_002, at
+55-56 dB in torch (under half an 8-bit code): its three pairs are the three worst frames (-3.2 to -3.8 dB); per-frame medians are -0.04
+and +0.03, and on the 30 3x pairs under 45 dB NFRUX is 0.09 dB above torch (31.25 / 31.16). The numbers are those of the scorecard's
+20-channel Arm DLL to the last digit. The v15 DLL missed there by 0.19 in the scorecard's run; v1 met it on 2026-11-26. Not yet explained.
+A14: NFRUX's LPIPS is below Arm's as released (no prior) at every multiplier, and equal to Arm with the prior within .0004.
+
+Timing, `ngx_harness --time` (ms a rendered frame, each evaluate submitted and waited for; the automatic rung, CUDA on both APIs; the
+three DLLs alternated, 4 runs each in two sessions, medians): v0.0.2 (7792c3a), the Steam Deck merge alone (2412568, v15 weights),
+and this commit (the merge with Arm's weights and 16 channels):
+
+| | v0.0.2 | merge | this |
+|---|---|---|---|
+| D3D12 1080p 2x / 6x | 0.81 / 2.43 | 0.81 / 2.25 | 0.74 / 2.20 |
+| D3D12 4K 2x / 6x | 1.22 / 3.90 | 1.15 / 3.68 | 1.16 / 3.57 |
+| Vulkan 1080p 2x / 6x | 0.93 / 2.75 | 0.91 / 2.32 | 0.87 / 2.28 |
+| Vulkan 4K 2x / 6x | 1.56 / 4.54 | 1.52 / 3.98 | 1.45 / 3.96 |
+| D3D12 dot4 forced, 1080p 2x / 6x | 1.37 / 3.72 | 1.19 / 3.43 | 1.17 / 3.36 |
+
+D3D12 4K 2x: the four runs gave 1.18-1.28 against the merge's 1.14-1.15; an 8-run alternation with per-pass timestamps then gave
+1.16 / 1.16 (merge) and 1.155 (this), with the network pass 0.138 -> 0.124 ms and the preprocess 0.048 -> 0.046 (NFRUX_TEST_TIMES,
+recording medians): no loss, the first set was session noise. D3D12 dot4 6x from the first session only (the second was disturbed:
+4.35 and 11.18 ms runs). Skyrim was being launched and closed on this machine throughout; every run that overlapped it was repeated.
+Run-to-run spread is about 0.02-0.05 ms at 1080p. The Steam Deck numbers in the section before were measured with v15's 20-channel
+input and are not repeated here (no Deck on this machine).
