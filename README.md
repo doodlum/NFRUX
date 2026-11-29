@@ -22,11 +22,11 @@ takes about ten minutes and helps tune NFRUX for your GPU. What is known per GPU
 
 Cost on the RTX 4070, ms per rendered frame (headless harness, idle GPU; details in [docs/RESULTS.md](docs/RESULTS.md)):
 
-| | 1080p 2x / 6x | 4K 2x / 6x |
-|---|---|---|
-| NFRUX, D3D12 | 0.74 / 2.20 | 1.16 / 3.57 |
-| NFRUX, Vulkan | 0.87 / 2.28 | 1.45 / 3.96 |
-| NVIDIA DLSS-G 310.9, D3D12 (2x only on RTX 40) | 1.76 / - | 3.63 / - |
+| | 1280x720 2x / 6x | 1080p 2x / 6x | 4K 2x / 6x |
+|---|---|---|---|
+| NFRUX, D3D12 | 0.57 / 1.67 | 0.76 / 2.08 | 1.09 / 3.45 |
+| NFRUX, Vulkan | 0.66 / 1.71 | 0.86 / 2.13 | 1.37 / 3.73 |
+| NVIDIA DLSS-G 310.9, D3D12 (2x only on RTX 40) | - | 1.76 / - | 3.63 / - |
 
 ## Install
 

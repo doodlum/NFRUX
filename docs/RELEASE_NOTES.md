@@ -11,6 +11,13 @@
   direct writes of the network's outputs into the textures the composite reads, cheaper recording, and optional recording into
   vkd3d-proton's Vulkan command list (`[D3D12] VulkanInterop=1`; native D3D12 is the default). Other GPUs with 32-lane waves time the
   wave32 kernel against the standard one at first start.
+- **Cheaper fixed cost per frame**, which matters most at small sizes: the Steam Deck's shared warping and depth dilation now run on every
+  GPU and both APIs from 3x; the optical flow's warp is computed inside its block match (four passes fewer a frame); the flow's passes take
+  their level as a root constant and bind one descriptor set a frame each; fewer parameter reads and switch checks per call. On an RTX 4070,
+  ms per rendered frame, before / after: D3D12 1280x701 2x 0.596 / 0.569, 1280x720 6x 1.763 / 1.670, 1080p 2x 0.773 / 0.758, 6x 2.169 /
+  2.076, 4K 6x 3.544 / 3.452; Vulkan 1280x701 2x 0.698 / 0.663, 1280x720 6x 1.812 / 1.708, 1080p 2x 0.893 / 0.861, 6x 2.207 / 2.127, 4K 6x
+  3.863 / 3.734 (docs/RESULTS.md, "Small sizes").
+- `ngx_harness --time` prints three decimal places.
 - Every path still gives the same image as every other.
 
 ## 0.0.2

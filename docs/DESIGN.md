@@ -65,7 +65,12 @@ its timesteps (z = timestep, the shaders' `...Batch` variants, `NFRUX_BATCH`): a
 timestep, at its binding + 16 x timestep, and picked by the workgroup's z; timesteps 1-4 are in the constants; the warp's
 timestep-free outputs and the colour history are stored by timestep 0. 2x keeps the one-timestep passes (with nothing to pick, the
 picking cost the 1080p preprocess 0.052 -> 0.059 ms on the RTX 4070). The networks run as one batch (CUDA: one launch a layer; D3D12 dot4 /
-integers and Vulkan: layer by layer, each layer's barriers for all of them at once).
+integers and Vulkan: layer by layer, each layer's barriers for all of them at once). From 3x the motion warp does its timestep-free work once a batch
+(depth dilation, camera reprojection, packed motion; each timestep still scatters its own) and the preprocess reads each depth image's nearest-depth
+offsets from a texture made once for it (`kFiWarpFlowShared`, `kDepthWinners`, `kFiPreprocessCachedBatch`): first for the Steam Deck, on every GPU since
+2026-11-29 (`NFRUX_TEST_NO_SHARED_WARP` turns it off). The optical flow's levels 5-2 are a block match (with the level's warp of TP1 in it, for each texel
+its search reads) and a filter (with the median in it) each; the pyramid, the match and the filter take the level as a root constant, so each pass's
+dispatches of a frame share one descriptor set (the match and the filter one pipeline layout).
 
 The graph is Arm's NFRU v2: 16 input channels (colour warped by the vectors and by the flow from both frames, both warped depths, both disocclusion masks), 16 bytes a pixel; the
 timestep enters only through the warps and the composite's timestep prior (softmax weights [1 - t, t, 1 - t, t] on the blend logits, `50_postprocess`, at every multiplier;
@@ -137,7 +142,9 @@ Diagnosis switches in the DLL, off unless set: NFRUX_TEST_D3D12_MESSAGES (the de
 Lists may be COMPUTE or DIRECT; NRI is patched (build_nri.ps1) to use 0x40, not 0xC0, for shader resources on DIRECT lists. Barriers use compute-legal states only
 (NON_PIXEL_SHADER_RESOURCE, UNORDERED_ACCESS, COPY_*), since lists may be COMPUTE type. Dispatches are recorded in groups: one that binds nothing the
 pending group writes, and writes nothing it binds, joins it, and the group's barriers go before all its dispatches (rhi_nri.cpp, Drain); anything else
-records the group first; NFRUX_FULL_BARRIERS records each dispatch alone. No blits: scaling or converting copies
+records the group first; NFRUX_FULL_BARRIERS records each dispatch alone. A pipeline layout, a pipeline and a descriptor set are bound only
+when they change; passes made together (Device::CreatePasses) share a layout, and a dispatch whose bindings and constants' bytes are the last
+one's of its layout in the same recording takes that descriptor set again (root constants, Bind::Push, are what differ). No blits: scaling or converting copies
 are a compute pass. Depth: plane 0, the R32F / R24X8 / R16 SRV of its typeless family; Vulkan depth aspect. After a D3D12
 Evaluate the caller must rebind descriptor heaps, root signature and PSO (NGX's rule); after Vulkan, compute bindings.
 

@@ -899,3 +899,89 @@ recording medians): no loss, the first set was session noise. D3D12 dot4 6x from
 4.35 and 11.18 ms runs). Skyrim was being launched and closed on this machine throughout; every run that overlapped it was repeated.
 Run-to-run spread is about 0.02-0.05 ms at 1080p. The Steam Deck numbers in the section before were measured with v15's 20-channel
 input and are not repeated here (no Deck on this machine).
+
+# Small sizes: the fixed cost of a frame (2026-11-29, RTX 4070 idle; a36f320 -> eb7becd, shipped and strict builds)
+
+VARIANTS gaps 1 and 2 below 1080p. The network's input lane is at most 540 rows, so from 720p up most of a frame costs the same:
+GPU time by pass (`NFRUX_TEST_TIMES=2`, recording medians, ms), this round's end at 1280x701 and 1080p 2x on D3D12: network 0.129 /
+0.126, preprocess 0.047 / 0.044, motion warp 0.035 / 0.034, inpaint seed and mips 0.011 / 0.011, warp TM1 and fill 0.007 / 0.010, hints
+0.008 / 0.009: about 0.24 ms that does not scale. What scales is the optical flow (with the display, up to 1080 rows: level 2's match
+0.029 / 0.058, its filter 0.011 / 0.022), the composite (0.033 / 0.076) and, from 1.5x the lane, the downsample (0 / 0.044). Of
+1280x701 2x's 0.596 ms (D3D12, harness), the GPU is 0.369 and the recording's CPU 0.153; the rest is the harness's submission and wait.
+
+CPU of a 1280x701 2x evaluate on D3D12 at a36f320 (QueryPerformanceCounter scopes in a scratch build, warm frames, us): the call 163,
+of which reading the parameters 15, BeginFrame 6.5, the interpolator 130 (the CUDA network's recording 62: 22 NVAPI launches at 1.6
+each, its barriers and the copies into the parameter textures; 30 dispatches at about 2 each, a barrier batch 0.8 of it), wrapping the
+host's images 8 (6 calls), EndFrame 3.5. Vulkan the same but vkCmdBindDescriptorSets: 1.2 us a call whatever the set (4 to 17
+bindings, and a second bind of the same set costs as much), so a dispatch costs 3.4 against D3D12's 2.0; the CUDA network's
+recording 30. Dispatches that wait on the one before (27 of the 30) each cost a barrier and a GPU drain; most of the small passes
+(the pyramid's levels 2-5, the flow at levels 5-3, the inpaint mips) are 1-4 us of GPU each, that cost.
+
+`ngx_harness --time`, ms a rendered frame (a36f320 and this, alternated, 4 runs each, medians; the automatic rung, CUDA on both APIs):
+
+| | 1280x701 2x | 1280x720 2x / 6x | 1080p 2x / 6x | 4K 2x / 6x |
+|---|---|---|---|---|
+| D3D12 a36f320 | 0.596 | 0.590 / 1.763 | 0.773 / 2.169 | 1.120 / 3.544 |
+| D3D12 now | **0.569** | **0.566 / 1.670** | **0.758 / 2.076** | **1.093 / 3.452** |
+| Vulkan a36f320 | 0.698 | 0.692 / 1.812 | 0.893 / 2.207 | 1.414 / 3.863 |
+| Vulkan now | **0.663** | **0.661 / 1.708** | **0.861 / 2.127** | **1.367 / 3.734** |
+
+CPU of the evaluates (the calls column), 1280x701 2x: D3D12 0.153 -> 0.132 ms, Vulkan 0.157 -> 0.124; 1080p 6x D3D12 0.332 ->
+0.297, Vulkan 0.257 -> 0.222. No size or multiplier is slower. This session's a36f320 reads 0.773 at 1080p 2x on D3D12 where the
+last round's read 0.74 (session to session; within a session the spread is 0.002-0.005 ms, as the three places now show).
+
+GPU time by pass at 1280x701 2x (`NFRUX_TEST_TIMES=2`, ms, recording medians; the profiled harness runs read higher than the
+timings above):
+
+| | D3D12 a36f320 | D3D12 now | Vulkan a36f320 | Vulkan now |
+|---|---|---|---|---|
+| hints, warp clear, pyramid levels 1-5 | 0.024 | 0.020 | 0.029 | 0.029 |
+| motion warp | 0.036 | 0.035 | 0.037 | 0.037 |
+| optical flow, levels 5-2 (warp, match, filter; now match and filter) | 0.082 | 0.078 | 0.081 | 0.076 |
+| (of which level 2's match) | 0.024 | 0.029 | 0.023 | 0.026 |
+| warp TM1, fill | 0.007 | 0.007 | 0.008 | 0.008 |
+| preprocess | 0.047 | 0.047 | 0.047 | 0.047 |
+| inpaint seed and mips | 0.010 | 0.011 | 0.016 | 0.016 |
+| network (CUDA kernels, copies into the parameter textures) | 0.128 | 0.129 | 0.174 | 0.174 |
+| inpaint | 0.002 | 0.001 | 0.004 | 0.004 |
+| composite with the history store | 0.033 | 0.033 | 0.031 | 0.031 |
+| copy into the host's output | 0 | 0 | 0.010 | 0.010 |
+| **(recording)** | **0.369** | **0.361** | **0.437** | **0.432** |
+| calls, ms CPU (same runs) | 0.167 | 0.146 | 0.170 | 0.134 |
+
+Most of the gain is CPU: dispatches, descriptor sets and binds fewer; the GPU's share is the four warp passes' barriers.
+
+| Commit | What | Effect (RTX 4070, ms a rendered frame) |
+|---|---|---|
+| af6bfe7 | The Steam Deck's shared warping and cached depth offsets on every GPU and both APIs (from 3x; were Steam Deck D3D12 only; `NFRUX_TEST_NO_SHARED_WARP=1` turns them off) | 6x: D3D12 1280x720 1.770 -> 1.710, 1080p 2.170 -> 2.110, 4K 3.540 -> 3.480; Vulkan 1.800 -> 1.760, 2.210 -> 2.170, 3.800 -> 3.770 |
+| 2406ae0 | `ngx_harness --time`: three decimal places | measurement |
+| bff825e | Front end: a subrect's base read only when it has a size (22 parameter reads fewer at a batch's first evaluate, 8 at the others); the camera's names without strings; two test switches read once instead of every recording | 1280x701 2x D3D12 0.597 -> 0.583 (calls 0.153 -> 0.140), Vulkan 0.693 -> 0.692 |
+| 55bbcd9 | Optical flow: the warp inside the block match (4 passes, 4 barriers and the R8 image fewer; the match reads each warped byte back through a 256-texel R8 table written at resets) | 1280x701 2x D3D12 0.583 -> 0.576, Vulkan 0.692 -> 0.679; 1080p 0.763 -> 0.759, 0.893 -> 0.880 |
+| eb7becd | The flow's level as a root constant: the pyramid's 5 dispatches use one descriptor set, the match's and filter's 8 one set and one pipeline layout (rhi: Device::CreatePasses, Bind::Push; a layout, pipeline or set bound only when it changes): 11 sets and 10 binds fewer a frame | 1280x701 2x D3D12 0.580 -> 0.570, Vulkan 0.680 -> 0.669; 1080p 0.759 -> 0.754, 0.881 -> 0.856 |
+
+Every byte kept, every commit: each commit's own tree built shipped and strict (af6bfe7, bff825e with the harness commit before it, 55bbcd9, eb7becd):
+
+| Gate | Shipped | Strict |
+|---|---|---|
+| ml_conformance_d3d12 (CUDA rows / tiled, dot4, dot4 wave32, int32; 64x64, 744x464, 960x544) | exact | exact |
+| ml_conformance_vulkan (CUDA, coopmat int8 / fp16 / bf16, dot4 tiled, dot4, scalar) | exact | exact |
+| parity (D3D12 against Vulkan) | worst 100.37 dB | 0 differing bytes, every output and intermediate |
+| ngx_harness: D3D12 default, dot4 kernel 0 and 1 (`NFRUX_TEST_D3D12_DOT4`), scalar; Vulkan default, dot4, scalar, coopmat | 78/78 each | 78/78 each |
+| rungs_test | passed | passed |
+| a36f320's bytes: parity dumps of 11 configurations, both APIs, every output and intermediate (508 files; 1080p 2x / 6x, 4K from 1080p, 1277x719 RGB10A2 inverted, the 64-frame sample at 6x, 1280x720 BGRA8 from 640x360, 1600x900 RGBA16F, 4K inverted, 1280x701 2x / 3x, 640x360 6x); the sample recording through the DLL at 2x / 4x / 6x, both APIs (216 frames); the 15 decimated sample recordings (2x-6x) through parity, both APIs (1164 frames) | 1888 files, 0 differ | 1888 files, 0 differ |
+| Steam Deck paths forced (test builds with `NFRUX_TEST_FORCE_DECK`; af6bfe7 and eb7becd): parity default and dot4 tiled; ngx_harness D3D12 default, dot4 (wave32, direct textures), dot4 kernel 0, Vulkan default, dot4 tiled (direct params); with dot4 forced the parity dumps and DLL replays against a36f320's forced the same way (724 files) | worst 100.37 dB; 78/78 each; 0 differ | 0 differing bytes; 78/78 each; 0 differ |
+
+D3D12 with the network forced to dot4 (the path of D3D12 games on AMD and Intel GPUs), a36f320 / now, 3 alternated runs: 1280x720 2x
+1.014 / 0.993, 6x 2.941 / 2.839, 1080p 6x 3.294 / 3.216. Not run this round: the Vulkan synchronisation validation layer and the D3D12
+debug layer (the passes that share a descriptor set hold views of the other pass's resources in other states; no shader reads them).
+
+Not kept or not done: the warp inside the match at levels 5-3 only (level 2's warp a pass of its own): 1280x701 2x D3D12 0.578, Vulkan
+0.685, against 0.576 / 0.679 with all four levels (level 2's match is 0.005 ms slower with the warp in it, its own pass and barrier
+cost more). The descriptor-set bind on Vulkan has no cheaper core path: push descriptors and descriptor buffers are not among the
+features enabled on the game's device (DESIGN, "Vulkan features"), so the remaining lever is fewer binds. Fusing the filter of one
+level into the next level's match would remove three more passes but recompute the filter for an 11 x 11 coarse tile per 8 x 8 group
+(about 7x at level 3), and the inpaint mips cannot be fused (each samples the level before through the texture unit, which a
+dispatch cannot read back after writing). The CUDA network's 22 launches stay: its low-resolution layers (68 x 124, ten layers of
+about 4 us each, mostly launch and barrier) would need a grid-wide barrier between layers to share a kernel, which nothing guarantees
+without a cooperative launch. Running the inpaint seed and mips inside the CUDA network's barriers (they do not depend on it) was not
+tried: every D3D12 barrier on this GPU drains it, so it needs the two barrier streams merged.
