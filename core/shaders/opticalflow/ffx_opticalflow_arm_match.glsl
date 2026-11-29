@@ -8,11 +8,15 @@
 // the Lucas-Kanade step reads the same texels from shared memory instead of fetching them per thread.
 // Ported from Arm's ML Emulation Layer for Vulkan (github.com/arm/ai-ml-emulation-layer-for-vulkan, Apache-2.0).
 //
-// FFX_OF_IMAGE=arm (ffx_opticalflow_arm_common.h), per level, step 2 of 4: the layer's block_match_of.comp and
-// subpixel_me.comp in one pass. Per texel of the level, TM1's 5x5 block against the warped TP1 at the 49 offsets of
-// +-3 in the Motion Engine's spiral order (equal costs to the earlier, zero off the level); then a Lucas-Kanade step
-// in half precision on the block's border ring (24 texels) around the match, dropped where 1 texel or more, and the
-// coarser level's flow added. Also keeps the match's cost, which the last level compares with the hint's.
+// FFX_OF_IMAGE=arm (ffx_opticalflow_arm_common.h), per level, steps 1 and 2 of 4: the layer's mv_process_and_warp.comp,
+// block_match_of.comp and subpixel_me.comp in one pass. The warp (step 1): TP1's level warped by the coarser level's filtered
+// flow (bilinear, doubled; at level 5 TP1's level as it is), so that the block match searches only the residual; computed for
+// each texel of the workgroup's search area here (until 2026-11-29 a pass of its own that wrote an R8 image, which this read:
+// its bytes are the same, and each is read back as that image gave it, through r_unorm8). Then per texel of the level, TM1's
+// 5x5 block against the warped TP1 at the 49 offsets of +-3 in the Motion Engine's spiral order (equal costs to the earlier,
+// zero off the level); then a Lucas-Kanade step in half precision on the block's border ring (24 texels) around the match,
+// dropped where 1 texel or more, and the coarser level's flow added. Also keeps the match's cost, which the last level
+// compares with the hint's.
 
 #version 450
 #extension GL_EXT_shader_8bit_storage : require
@@ -30,8 +34,9 @@
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 1)        uniform texture2D r_pyramid_tm1;  // template
-layout(set = 0, binding = 2)        uniform texture2D r_arm_warp;     // search
+layout(set = 0, binding = 2)        uniform texture2D r_pyramid_tp1;  // search, warped here
 layout(set = 0, binding = 3)        uniform texture2D r_arm_flow;     // the coarser level's filtered flow
+layout(set = 0, binding = 6)        uniform texture2D r_unorm8;       // 256 x 1 R8: byte q at texel q (ffx_opticalflow_arm_unorm8.glsl)
 layout(set = 0, binding = 4, rg16f) uniform writeonly image2D rw_arm_sub;
 layout(set = 0, binding = 5, r32ui) uniform writeonly uimage2D rw_arm_match;  // the match's cost
 
@@ -50,6 +55,17 @@ shared float     sH[SW * kT * 8];
 shared float     sTf[kF * kF];
 shared float     sWf[kW * kW];
 
+// The warp's byte at pos (inside the level): TP1's level at pos + the coarser level's flow, quantised (convert_uint8).
+FfxUInt32 ArmWarpTexel(const FfxInt32x2 pos)
+{
+    FfxFloat32x2 flow = FfxFloat32x2(0.0f);
+    if (ubo._CoarseDims.x > 0)
+        flow = FfxFloat32x2(f16vec2(ArmBilinear(r_arm_flow, 0, ubo._CoarseDims, (FfxFloat32x2(pos) + 0.5f) * 0.5f).xy * 2.0f));
+    precise FfxFloat32x2 src = FfxFloat32x2(pos) + 0.5f + flow;
+    const FfxFloat32     w   = ArmBilinear(r_pyramid_tp1, ubo._LevelRow, ubo._LevelDims, src).x;
+    return ArmQuantize(w);
+}
+
 void main()
 {
     const FfxInt32x2 pos = FfxInt32x2(gl_GlobalInvocationID.xy);
@@ -65,9 +81,15 @@ void main()
     {
         const FfxInt32x2 p   = base - ARM_BLOCK_R - SR + FfxInt32x2(k % kW, k / kW);
         const bool       off = any(lessThan(p, FfxInt32x2(0))) || any(greaterThanEqual(p, ubo._LevelDims));
-        const float      v   = off ? 0.0f : texelFetch(r_arm_warp, p, 0).x;
+        float v = 0.0f, u = 0.0f;
+        if (!off)
+        {
+            const FfxUInt32 q = ArmWarpTexel(p);
+            v = texelFetch(r_unorm8, FfxInt32x2(q, 0), 0).x;  // as the warp's R8 image read back
+            u = float(q);                                       // ArmU8(v): the byte itself
+        }
         sWf[k] = v;
-        sW[k]  = off ? 0.0f : float(ArmU8(v));
+        sW[k]  = u;
     }
     barrier();
     // A thread's tile rows (two of the 12 x 8 row-sum places: li and li + 64): their TM1 texels kept for every row of offsets.

@@ -166,12 +166,13 @@ struct Interpolator::Impl
     // [0] one timestep, [1] a batch's timesteps in one dispatch (the shaders' ...Batch variants)
     bool sharedWarp = false;
     PassPtr  initWarp[2], warp[2], warpTm1[2], fillTm1[2], preprocess[2], inpaintSeed[2], inpaintMip[2], inpaint[2], post[2], postHistory[2];
-    PassPtr  mvHints, pyramidP, flowWarp, match, bilateral;
+    PassPtr  mvHints, pyramidP, match, bilateral, unorm8Pass;
+    Tex      unorm8;  // 256 x 1 R8: byte q at texel q, for the match's warped bytes (written at each reset, beside the hints)
     PassPtr  depthOffsetPass;
     Tex      depthOffsets[2];                  // pairs with the raw depth history
     bool     depthOffsetsReady[2] = {};
     Tex      dynMask[2], depthTm1[2], colorTm1[2], prep[2], reducedMotion, ofColour;
-    Tex      computedMv, flow, pyramid[2], fWarp, fMatch, fSub, fFlow;
+    Tex      computedMv, flow, pyramid[2], fMatch, fSub, fFlow;
     bool     pyramidValid = false;
     uint32_t dynCur = 0, depthCur = 0, prepCur = 0, pyrCur = 0;
     uint64_t frame = 0;
@@ -263,8 +264,8 @@ bool Interpolator::Impl::Create(std::string* error)
     case Format::RGBA16Float: NFRUX_PASS2(post, kFiPostprocessNoHistoryRgba16f) NFRUX_PASS2(postHistory, kFiPostprocessHistoryRgba16f) break;
     default: return fail("unsupported output format");
     }
-    NFRUX_PASS(mvHints, kOfMvHints) NFRUX_PASS(pyramidP, kOfArmPyramid) NFRUX_PASS(flowWarp, kOfArmWarp)
-    NFRUX_PASS(match, kOfArmMatch) NFRUX_PASS(bilateral, kOfArmBilateral)
+    NFRUX_PASS(mvHints, kOfMvHints) NFRUX_PASS(pyramidP, kOfArmPyramid) NFRUX_PASS(match, kOfArmMatch) NFRUX_PASS(bilateral, kOfArmBilateral)
+    NFRUX_PASS(unorm8Pass, kOfArmUnorm8)
     level[0] = ofInput;
     int32_t rows = 0;
     for (uint32_t l = 1; l < 6; ++l)
@@ -284,7 +285,7 @@ bool Interpolator::Impl::Create(std::string* error)
     if (allInput) tex(reducedMotion, Format::RG16Float, mvLane);
     tex(computedMv, Format::RG16Float, of), tex(flow, Format::RG16Float, of);
     for (auto& t : pyramid) tex(t, Format::R8Unorm, {level[1].width, uint32_t(rows)});
-    tex(fWarp, Format::R8Unorm, level[2]), tex(fMatch, Format::R32Uint, level[2]);
+    tex(unorm8, Format::R8Unorm, {256, 1}), tex(fMatch, Format::R32Uint, level[2]);
     tex(fSub, Format::RG16Float, level[2]), tex(fFlow, Format::RG16Float, level[2]);
     if (!ok)
         return fail("out of memory");
@@ -388,11 +389,12 @@ bool Interpolator::Impl::Match(bool reset)
             ic.level_dims[0] = int32_t(d.width), ic.level_dims[1] = int32_t(d.height);
             ic.coarse_dims[0] = int32_t(cc.width), ic.coarse_dims[1] = int32_t(cc.height);
             const uint32_t gx = Groups(d.width), gy = Groups(d.height);
-            const Bind w[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, p1), Bind::Tex(2, *fFlow), Bind::Tex(3, *fWarp)};
-            const Bind mb[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, *fWarp), Bind::Tex(3, *fFlow), Bind::Tex(4, *fSub), Bind::Tex(5, *fMatch)};
             const Bind bl[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fSub), Bind::Tex(4, *fMatch),
                                Bind::Tex(5, *computedMv), Bind::Tex(6, *fFlow), Bind::Tex(7, *flow)};
-            if (!flowWarp->Dispatch(w, 4, gx, gy) || !match->Dispatch(mb, 6, gx, gy) || !bilateral->Dispatch(bl, 8, gx, gy))  // the median in the filter
+            // The warp in the match (TP1's level and the coarser flow read there for each texel of the search), the median in the filter.
+            const Bind mb[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fFlow), Bind::Tex(4, *fSub), Bind::Tex(5, *fMatch),
+                               Bind::Tex(6, *unorm8)};
+            if (!match->Dispatch(mb, 7, gx, gy) || !bilateral->Dispatch(bl, 8, gx, gy))
                 return false;
         }
     }
@@ -456,6 +458,13 @@ bool Interpolator::Impl::Frame(const FrameInputs& in, uint32_t count, uint32_t t
     const Texture& flowColour = ofColour ? *ofColour : color;
     if (!Hints(in))
         return false;
+    if (reset)
+    {
+        // At a reset (every interpolator's first frame), beside the hints: the bytes the match warps, as R8 texels read them back. A
+        // reset frame runs no match; the frames after it read this, as they read the pyramid it makes.
+        const Bind b[] = {Bind::Tex(0, *unorm8)};
+        if (!unorm8Pass->Dispatch(b, 1, 256 / 64, 1)) return false;
+    }
     memcpy(lastVP, in.viewProjection, sizeof(lastVP));
 
     const Texture &dynTm1 = *dynMask[dynCur ^ 1], &dynTp1 = *dynMask[dynCur], &dTm1 = *depthTm1[depthCur], &dNext = *depthTm1[depthCur ^ 1];
