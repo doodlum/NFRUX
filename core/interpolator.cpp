@@ -264,8 +264,15 @@ bool Interpolator::Impl::Create(std::string* error)
     case Format::RGBA16Float: NFRUX_PASS2(post, kFiPostprocessNoHistoryRgba16f) NFRUX_PASS2(postHistory, kFiPostprocessHistoryRgba16f) break;
     default: return fail("unsupported output format");
     }
-    NFRUX_PASS(mvHints, kOfMvHints) NFRUX_PASS(pyramidP, kOfArmPyramid) NFRUX_PASS(match, kOfArmMatch) NFRUX_PASS(bilateral, kOfArmBilateral)
-    NFRUX_PASS(unorm8Pass, kOfArmUnorm8)
+    NFRUX_PASS(mvHints, kOfMvHints) NFRUX_PASS(pyramidP, kOfArmPyramid) NFRUX_PASS(unorm8Pass, kOfArmUnorm8)
+    {
+        // The match and the filter: one pipeline layout, and one descriptor set for all their dispatches of a frame (the level is a
+        // root constant), so the eight dispatches bind it once.
+        const Shader* sh[] = {s.depthInverted ? &shaders::kOfArmMatchInv : &shaders::kOfArmMatch, s.depthInverted ? &shaders::kOfArmBilateralInv : &shaders::kOfArmBilateral};
+        PassPtr       pp[2];
+        if (!dev.CreatePasses(sh, 2, pp)) return fail("pass kOfArmMatch");
+        match = std::move(pp[0]), bilateral = std::move(pp[1]);
+    }
     level[0] = ofInput;
     int32_t rows = 0;
     for (uint32_t l = 1; l < 6; ++l)
@@ -351,56 +358,52 @@ bool Interpolator::Impl::Hints(const FrameInputs& in)
     return mvHints->Dispatch(b, 3, Groups(of.width, 16), Groups(of.height, 16));
 }
 
+// The constants of the pyramid, the match and the filter: the same for every level (a level's texels and first row in levels[l - 1];
+// the dispatch's level is a root constant), so each pass's dispatches of a frame share one descriptor set.
 ImageConstants Interpolator::Impl::Image() const
 {
     ImageConstants ic = {};
     ic.src_dims[0] = int32_t(ofInput.width), ic.src_dims[1] = int32_t(ofInput.height);
     ic.hint_dims[0] = int32_t(of.width), ic.hint_dims[1] = int32_t(of.height);
     ic.unorm8 = s.outputFormat == Format::RGBA8Unorm || s.outputFormat == Format::BGRA8Unorm;
+    for (uint32_t l = 1; l < 6; ++l) ic.levels[l - 1][0] = int32_t(level[l].width), ic.levels[l - 1][1] = int32_t(level[l].height), ic.levels[l - 1][2] = row[l];
     return ic;
 }
 
-bool Interpolator::Impl::Pyramid(const Texture& color, int32_t l)  // TP1's level l
+bool Interpolator::Impl::Pyramid(const Texture& color, int32_t l)  // TP1's level l, from level l - 1 (level 0: the colour)
 {
-    ImageConstants ic = Image();
-    const Dims     d = level[l], p = level[l - 1];
-    ic.level = l, ic.level_row = row[l], ic.coarse_row = row[l - 1];
-    ic.level_dims[0] = int32_t(d.width), ic.level_dims[1] = int32_t(d.height);
-    ic.coarse_dims[0] = int32_t(p.width), ic.coarse_dims[1] = int32_t(p.height);
-    const Bind b[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, color), Bind::Tex(2, *pyramid[pyrCur])};
-    return pyramidP->Dispatch(b, 3, Groups(d.width), Groups(d.height));
+    const ImageConstants ic = Image();
+    const Dims           d  = level[l];
+    const Bind           b[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, color), Bind::Tex(2, *pyramid[pyrCur]), Bind::Push(&l, sizeof(l))};
+    return pyramidP->Dispatch(b, 4, Groups(d.width), Groups(d.height));
 }
 
 // After the hints and all of TP1's pyramid: the flow (levels 5 to 2), or the hints as the flow.
 bool Interpolator::Impl::Match(bool reset)
 {
     const Texture &p1 = *pyramid[pyrCur], &m1 = *pyramid[pyrCur ^ 1];
-    ImageConstants ic = Image();
     static const bool noFlow = EnvFlag("NFRUX_TEST_NO_FLOW", false);  // cost measurement: the hints as the flow
     if (!pyramidValid || reset || noFlow)
         dev.CopyTexture(*computedMv, *flow);
     else
     {
         // The last level writes every texel of the flow (level 2 covers the hints' size): the hints are read where they are.
-        for (int32_t l = 5; l >= 2; --l)
+        // Both passes take every binding of their shared descriptor set: the match 1-6 (the warp in it: TP1's level and the coarser
+        // flow read for each texel of the search), the filter 1, 2 and 8-12 (the median in it).
+        const ImageConstants ic = Image();
+        int32_t              l  = 5;
+        const Bind b[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fFlow), Bind::Tex(4, *fSub), Bind::Tex(5, *fMatch),
+                          Bind::Tex(6, *unorm8), Bind::Tex(8, *fSub), Bind::Tex(9, *fMatch), Bind::Tex(10, *computedMv), Bind::Tex(11, *fFlow), Bind::Tex(12, *flow),
+                          Bind::Push(&l, sizeof(l))};
+        for (; l >= 2; --l)
         {
-            const Dims d = level[l], cc = l == 5 ? Dims{0, 0} : level[l + 1];
-            ic.level = l, ic.level_row = row[l], ic.coarse_row = 0, ic.final = l == 2;
-            ic.level_dims[0] = int32_t(d.width), ic.level_dims[1] = int32_t(d.height);
-            ic.coarse_dims[0] = int32_t(cc.width), ic.coarse_dims[1] = int32_t(cc.height);
-            const uint32_t gx = Groups(d.width), gy = Groups(d.height);
-            const Bind bl[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fSub), Bind::Tex(4, *fMatch),
-                               Bind::Tex(5, *computedMv), Bind::Tex(6, *fFlow), Bind::Tex(7, *flow)};
-            // The warp in the match (TP1's level and the coarser flow read there for each texel of the search), the median in the filter.
-            const Bind mb[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fFlow), Bind::Tex(4, *fSub), Bind::Tex(5, *fMatch),
-                               Bind::Tex(6, *unorm8)};
-            if (!match->Dispatch(mb, 7, gx, gy) || !bilateral->Dispatch(bl, 8, gx, gy))
+            const uint32_t gx = Groups(level[l].width), gy = Groups(level[l].height);
+            if (!match->Dispatch(b, 13, gx, gy) || !bilateral->Dispatch(b, 13, gx, gy))
                 return false;
         }
     }
     return true;
 }
-
 bool Interpolator::Impl::Frame(const FrameInputs& in, uint32_t count, uint32_t total)
 {
     if (!MakeOuts(count, nullptr))

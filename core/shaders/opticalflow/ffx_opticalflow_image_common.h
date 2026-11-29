@@ -26,3 +26,13 @@ layout(set = 0, binding = 0, std140) uniform Uniforms {
 }ubo;
 #define _LevelDimsAll(l) (ubo._Levels[l].xy)
 #define _LevelRows(l)    (ubo._Levels[l].z)
+
+#if NFRUX_LEVEL_PUSH
+// The level a dispatch computes, as a root (push) constant; every other constant is the same for all levels, so a pass's
+// dispatches of one frame share one descriptor set (the pyramid's; the match's and the filter's). Level l's texels and first
+// row are _Levels[l - 1]; level 0 is the colour's size (_SrcDims, row 0).
+layout(push_constant) uniform NfruxLevelPush { FfxInt32 _Level; } nfruxLevelPush;
+#define NFRUX_LEVEL      (nfruxLevelPush._Level)
+#define NFRUX_DIMS(l)    ((l) > 0 ? ubo._Levels[(l) - 1].xy : ubo._SrcDims)
+#define NFRUX_ROW(l)     ((l) > 0 ? ubo._Levels[(l) - 1].z : 0)
+#endif

@@ -27,18 +27,24 @@
 
 #include "ffx_opticalflow_arm_common.h"
 
+// The level (a root constant, NFRUX_LEVEL_PUSH): its texels and first row; level 2 is the last.
+#define LEVEL_DIMS NFRUX_DIMS(NFRUX_LEVEL)
+#define LEVEL_ROW  NFRUX_ROW(NFRUX_LEVEL)
+#define FINAL      (NFRUX_LEVEL == 2)
+
 #define GROUP 8
 #define TILE (GROUP + 2 * ARM_BLOCK_R)  // 12: the group's texels and the 5x5 neighbourhoods' border
 
 layout (local_size_x = GROUP, local_size_y = GROUP, local_size_z = 1) in;
 
 layout(set = 0, binding = 1)        uniform texture2D r_pyramid_tm1;
+// Bindings 3-6 are the block match's (one descriptor set and pipeline layout for both passes, all levels: NFRUX_LEVEL_PUSH).
 layout(set = 0, binding = 2)        uniform texture2D r_pyramid_tp1;
-layout(set = 0, binding = 3)        uniform texture2D r_arm_sub;    // the match's flow: its 3x3 median (step 3) is taken here
-layout(set = 0, binding = 4)        uniform utexture2D r_arm_match;
-layout(set = 0, binding = 5)        uniform texture2D r_flow_hint;  // the hint, colour pixels per 4x4 cell
-layout(set = 0, binding = 6, rg16f) uniform writeonly image2D rw_arm_flow;
-layout(set = 0, binding = 7, rg16f) uniform writeonly image2D rw_flow;  // optical flow resolution
+layout(set = 0, binding = 8)        uniform texture2D r_arm_sub;    // the match's flow: its 3x3 median (step 3) is taken here
+layout(set = 0, binding = 9)        uniform utexture2D r_arm_match;
+layout(set = 0, binding = 10)       uniform texture2D r_flow_hint;  // the hint, colour pixels per 4x4 cell
+layout(set = 0, binding = 11, rg16f) uniform writeonly image2D rw_arm_flow;
+layout(set = 0, binding = 12, rg16f) uniform writeonly image2D rw_flow;  // optical flow resolution
 
 const float16_t kSigmaIntensityDivSqrt = float16_t(5.05129933779);
 const float16_t kSpatial               = float16_t(-0.00913);
@@ -60,25 +66,25 @@ shared FfxUInt32  s_hint[TILE * TILE];  // the last level: TP1 warped by the hin
 // TP1's level 2 warped by the hint at p (dense_warp.comp), zero off the level as the RAW_SAD reads it.
 FfxUInt32 HintWarped(FfxInt32x2 p)
 {
-    if (any(lessThan(p, FfxInt32x2(0))) || any(greaterThanEqual(p, ubo._LevelDims)))
+    if (any(lessThan(p, FfxInt32x2(0))) || any(greaterThanEqual(p, LEVEL_DIMS)))
         return 0u;
     // The hint image is the output's size; past it (the level padded to even) a zero flow.
     const FfxFloat32x2 hint = all(lessThan(p, ubo._HintDims)) ? texelFetch(r_flow_hint, p, 0).xy : FfxFloat32x2(0.0f);
     precise FfxFloat32x2 src = FfxFloat32x2(p) + 0.5f + hint * 0.25f;
-    return ArmQuantize(ArmBilinear(r_pyramid_tp1, ubo._LevelRow, ubo._LevelDims, src).x);
+    return ArmQuantize(ArmBilinear(r_pyramid_tp1, LEVEL_ROW, LEVEL_DIMS, src).x);
 }
 
 void main()
 {
     const FfxInt32x2 origin = FfxInt32x2(gl_WorkGroupID.xy) * GROUP - ARM_BLOCK_R;
-    const bool       last   = ubo._Final != 0;
-    const FfxInt32x2 maxPos = ubo._LevelDims - FfxInt32x2(1);
+    const bool       last   = FINAL;
+    const FfxInt32x2 maxPos = LEVEL_DIMS - FfxInt32x2(1);
     for (FfxUInt32 i = gl_LocalInvocationIndex; i < SUB * SUB; i += GROUP * GROUP)
         s_sub[i] = f16vec2(texelFetch(r_arm_sub, clamp(origin - 1 + FfxInt32x2(i % SUB, i / SUB), FfxInt32x2(0), maxPos), 0).xy);
     for (FfxUInt32 i = gl_LocalInvocationIndex; i < TILE * TILE; i += GROUP * GROUP)
     {
         const FfxInt32x2 k = origin + FfxInt32x2(i % TILE, i / TILE);
-        s_tm1[i]           = ArmTexel(r_pyramid_tm1, ubo._LevelRow, ubo._LevelDims, k);
+        s_tm1[i]           = ArmTexel(r_pyramid_tm1, LEVEL_ROW, LEVEL_DIMS, k);
         if (last)
             s_hint[i] = HintWarped(k);
     }
@@ -106,7 +112,7 @@ void main()
     barrier();
 
     const FfxInt32x2 pos = FfxInt32x2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pos, ubo._LevelDims)) || (last && any(greaterThanEqual(pos, ubo._HintDims))))
+    if (any(greaterThanEqual(pos, LEVEL_DIMS)) || (last && any(greaterThanEqual(pos, ubo._HintDims))))
         return;
     const FfxInt32x2 local = FfxInt32x2(gl_LocalInvocationID.xy);
     precise float16_t centre    = float16_t(s_tm1[(local.y + ARM_BLOCK_R) * TILE + local.x + ARM_BLOCK_R]);
@@ -133,7 +139,7 @@ void main()
         // TM1 zero off the level (ArmU8Zero): inside it the clamped texel is the texel.
         const FfxInt32x2 b  = pos + FfxInt32x2(i % 5, i / 5) - ARM_BLOCK_R;
         const FfxInt32   t  = (local.y + i / 5) * TILE + local.x + i % 5;
-        const bool       inside = all(greaterThanEqual(b, FfxInt32x2(0))) && all(lessThan(b, ubo._LevelDims));
+        const bool       inside = all(greaterThanEqual(b, FfxInt32x2(0))) && all(lessThan(b, LEVEL_DIMS));
         const FfxUInt32  tm = inside ? ArmU8(s_tm1[t]) : 0u;
         hintCost += FfxUInt32(abs(FfxInt32(s_hint[t]) - FfxInt32(tm)));
     }

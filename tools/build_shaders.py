@@ -32,9 +32,9 @@ of_ = "shaders/opticalflow/ffx_opticalflow"
 fi_ = "shaders/frameinterpolation/ffx_frameinterpolation"
 # name, source, defines, inversion define, D3D12 shader model
 passes = []
-for n, s in [("kOfMvHints", of_ + "_mv_hints"), ("kOfArmPyramid", of_ + "_arm_pyramid"), ("kOfArmMatch", of_ + "_arm_match"),
-             ("kOfArmBilateral", of_ + "_arm_bilateral")]:
-    passes.append((n, s, OF, "DEPTH_INVERTED", 60))
+passes.append(("kOfMvHints", of_ + "_mv_hints", OF, "DEPTH_INVERTED", 60))
+for n, s in [("kOfArmPyramid", of_ + "_arm_pyramid"), ("kOfArmMatch", of_ + "_arm_match"), ("kOfArmBilateral", of_ + "_arm_bilateral")]:
+    passes.append((n, s, OF + ["-DNFRUX_LEVEL_PUSH=1"], "DEPTH_INVERTED", 60))  # the level as a root constant
 passes.append(("kOfArmUnorm8", of_ + "_arm_unorm8", [], "NFRUX_UNUSED", 60))
 INV = P + "INVERTED_DEPTH"
 D = FI + HIST
@@ -126,6 +126,8 @@ def build(job):
             h = h.replace("min16" + k, k)
         if "uint64_t" in h:  # SPIRV-Cross emits the 32-bit intrinsic for 64-bit buffer atomics
             h = h.replace(".InterlockedMin(", ".InterlockedMin64(")
+        # A push-constant block: the pipeline layout's root constant 0, register b0 in the root register space (1, rhi_nri.cpp CreatePass).
+        h = h.replace("cbuffer NfruxLevelPush\n", "cbuffer NfruxLevelPush : register(b0, space1)\n")
         open(b + ".hlsl", "w").write(h)
     run([XCROSS, b + ".spv", "--reflect", "--output", b + ".json"])
     run([DXC, "-nologo", "-T", f"cs_6_{sm - 60}", "-E", "main", "-O3", "-Wno-conversion", "-Wno-ambig-lit-shift", *([] if RELAXED and not name.startswith(ALWAYS) else ["-Gis"]),
@@ -144,6 +146,10 @@ def build(job):
             if kind == "images" and f": register(t{r['binding']}," in hl:
                 k = "SrvTexture"
             binds.append((r["binding"], k))
+    for r in refl.get("push_constants", []):  # the root constant's size in bytes, as its "binding"
+        binds.append((refl["types"][r["type"]]["members"][-1]["offset"] + 4, "Push"))
+    if "NfruxLevelPush" in hl and "register(b0, space1)" not in hl:
+        raise RuntimeError(f"{n}: the push-constant block was not given its register")
     return n, open(b + ".spv", "rb").read(), open(b + ".dxil", "rb").read(), sorted(set(binds)), sm
 
 

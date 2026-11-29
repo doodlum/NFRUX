@@ -96,11 +96,26 @@ struct BufN : Buffer
     mutable bool     groupWrite = false;
     ~BufN() override;
 };
+// A pipeline layout and the passes that use it (DevN::CreatePasses), with the descriptor set the last of their dispatches made.
+struct LayoutN
+{
+    DevN*                      dev = nullptr;
+    nri::PipelineLayout*       layout = nullptr;
+    std::vector<ShaderBinding> all;       // the union of the passes' bindings (no push constants), in the set's range order
+    uint32_t                   pushBytes = 0;
+    nri::DescriptorSet*        set = nullptr;  // the last set made, in recording `value`
+    uint32_t                   value = 0;
+    struct Saved { uint32_t binding; const void* resource; bool asUint; size_t size; };
+    std::vector<Saved>         binds;     // what it was made from (constants: their bytes in `data`)
+    std::vector<uint8_t>       data;
+    ~LayoutN();
+};
 struct PassN : Pass
 {
     DevN*                      dev = nullptr;
     std::string                name;
-    std::vector<ShaderBinding> bindings;
+    std::vector<ShaderBinding> bindings;  // its own (barriers and dispatch groups)
+    std::shared_ptr<LayoutN>   shared;
     nri::PipelineLayout*       layout = nullptr;
     nri::Pipeline*             pipeline = nullptr;
     ~PassN() override;
@@ -449,11 +464,25 @@ public:
 
     std::unique_ptr<Pass> CreatePass(const Shader& s) override
     {
-        auto p = std::make_unique<PassN>();
-        p->dev = this, p->name = s.name;
-        p->bindings.assign(s.bindings, s.bindings + s.bindingCount);
+        const Shader* one = &s;
+        std::unique_ptr<Pass> p;
+        return CreatePasses(&one, 1, &p) ? std::move(p) : nullptr;
+    }
+    bool CreatePasses(const Shader* const* shaders, uint32_t count, std::unique_ptr<Pass>* out) override
+    {
+        auto shared = std::make_shared<LayoutN>();
+        shared->dev = this;
+        for (uint32_t i = 0; i < count; ++i)
+            for (const ShaderBinding& b : std::vector<ShaderBinding>(shaders[i]->bindings, shaders[i]->bindings + shaders[i]->bindingCount))
+            {
+                if (b.kind == BindKind::Push) { shared->pushBytes = std::max(shared->pushBytes, b.binding); continue; }
+                auto same = std::find_if(shared->all.begin(), shared->all.end(), [&](const ShaderBinding& x) { return x.binding == b.binding; });
+                if (same == shared->all.end()) shared->all.push_back(b);
+                else if (same->kind != b.kind) return Log("%s: binding %u is another kind in a pass of its layout", shaders[i]->name, b.binding), false;
+            }
+        std::sort(shared->all.begin(), shared->all.end(), [](const ShaderBinding& a, const ShaderBinding& b) { return a.binding < b.binding; });
         std::vector<nri::DescriptorRangeDesc> ranges;
-        for (const ShaderBinding& b : p->bindings)
+        for (const ShaderBinding& b : shared->all)
         {
             nri::DescriptorRangeDesc r = {};
             r.baseRegisterIndex = b.binding, r.descriptorNum = 1, r.shaderStages = nri::StageBits::COMPUTE_SHADER;
@@ -465,20 +494,31 @@ public:
             case BindKind::SrvBuffer: r.descriptorType = nri::DescriptorType::STRUCTURED_BUFFER; break;
             case BindKind::UavBuffer: r.descriptorType = nri::DescriptorType::STORAGE_STRUCTURED_BUFFER; break;
             case BindKind::Sampler: r.descriptorType = nri::DescriptorType::SAMPLER; break;
+            case BindKind::Push: break;
             }
             ranges.push_back(r);
         }
         nri::DescriptorSetDesc sd = {0, ranges.data(), uint32_t(ranges.size())};
+        nri::RootConstantDesc rc = {0, shared->pushBytes, nri::StageBits::COMPUTE_SHADER};  // register b0 in space 1 (tools/build_shaders.py)
         nri::PipelineLayoutDesc ld = {};
         ld.rootRegisterSpace = 1, ld.descriptorSets = &sd, ld.descriptorSetNum = 1, ld.shaderStages = nri::StageBits::COMPUTE_SHADER;
-        nri::ComputePipelineDesc cd = {};
-        cd.shader.stage = nri::StageBits::COMPUTE_SHADER, cd.shader.entryPointName = "main";
-        cd.shader.bytecode = isVk ? s.spirv : s.dxil, cd.shader.size = isVk ? s.spirvBytes : s.dxilBytes;
-        if (!NRI_OK(n.CreatePipelineLayout(*dev, ld, p->layout))) return Log("%s: layout failed", s.name), nullptr;
-        cd.pipelineLayout = p->layout;
-        if (!NRI_OK(n.CreateComputePipeline(*dev, cd, p->pipeline))) return Log("%s: pipeline failed", s.name), nullptr;
-        if (Env("NFRUX_TEST_NAMES")) n.SetDebugName(p->pipeline, "NFRUX pipeline");
-        return p;
+        if (shared->pushBytes) ld.rootConstants = &rc, ld.rootConstantNum = 1;
+        if (!NRI_OK(n.CreatePipelineLayout(*dev, ld, shared->layout))) return Log("%s: layout failed", shaders[0]->name), false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const Shader& s = *shaders[i];
+            auto p = std::make_unique<PassN>();
+            p->dev = this, p->name = s.name, p->shared = shared, p->layout = shared->layout;
+            p->bindings.assign(s.bindings, s.bindings + s.bindingCount);
+            nri::ComputePipelineDesc cd = {};
+            cd.shader.stage = nri::StageBits::COMPUTE_SHADER, cd.shader.entryPointName = "main";
+            cd.shader.bytecode = isVk ? s.spirv : s.dxil, cd.shader.size = isVk ? s.spirvBytes : s.dxilBytes;
+            cd.pipelineLayout = shared->layout;
+            if (!NRI_OK(n.CreateComputePipeline(*dev, cd, p->pipeline))) return Log("%s: pipeline failed", s.name), false;
+            if (Env("NFRUX_TEST_NAMES")) n.SetDebugName(p->pipeline, "NFRUX pipeline");
+            out[i] = std::move(p);
+        }
+        return true;
     }
 
     std::mutex making;
@@ -882,7 +922,9 @@ public:
         else dying.push_back({next, r.buf});  // the token is written before the host's list ends: not free yet
     }
     std::atomic<int> cudaState = 0;  // 0 not tried, 1 in use, -1 not
-    const void* boundPass = nullptr;  // the pass whose layout and pipeline are set on the list (PassN::Dispatch)
+    const void* boundPass = nullptr;    // the pass whose pipeline is set on the list (PassN::Dispatch)
+    const void* boundLayout = nullptr;  // ... the pipeline layout, and the descriptor set bound with it
+    const void* boundSet = nullptr;
     uint32_t    finished = 0;
     bool        marked = false, ran = false;
     uint32_t    firstRun = 0;  // finished when the network first ran at its real size
@@ -932,7 +974,7 @@ public:
         pending.clear(), ++group;
         usedConstants = imageDescriptorsUsed = 0;
         descriptorPoolReady = false;
-        boundPass = nullptr;  // the host's list: nothing of ours is bound
+        boundPass = boundLayout = boundSet = nullptr;  // the host's list: nothing of ours is bound
         return true;
     }
     void PrepareDescriptorPool()
@@ -1079,7 +1121,7 @@ public:
     }
     // Dispatches are recorded in groups (PassN::Dispatch): one that binds nothing another of the group writes, and writes nothing
     // another binds, joins it; the group's barriers are recorded together before its dispatches. Anything else drains it first.
-    struct Pending { PassN* pass; nri::DescriptorSet* set; uint32_t gx, gy, gz; };
+    struct Pending { PassN* pass; nri::DescriptorSet* set; uint32_t gx, gy, gz, pushBytes; uint32_t push[4]; };
     std::vector<Pending> pending;
     uint32_t group = 1, dispatchSerial = 0;
     const bool grouping = !EnvFlag("NFRUX_FULL_BARRIERS", false) && !EnvFlag("NFRUX_TEST_NO_GROUPS", false);
@@ -1089,14 +1131,27 @@ public:
         Flush();
         for (const Pending& p : pending)
         {
-            if (boundPass != p.pass)  // the passes of a frame repeat back to back, one a timestep
+            if (boundLayout != p.pass->layout)  // passes that share a layout keep its descriptor set bound across their pipelines
             {
                 n.CmdSetPipelineLayout(*cmd, nri::BindPoint::COMPUTE, *p.pass->layout);
+                boundLayout = p.pass->layout, boundSet = nullptr;
+            }
+            if (boundPass != p.pass)  // the passes of a frame repeat back to back, one a timestep
+            {
                 n.CmdSetPipeline(*cmd, *p.pass->pipeline);
                 boundPass = p.pass;
             }
-            nri::SetDescriptorSetDesc sd = {0, p.set, nri::BindPoint::COMPUTE};
-            n.CmdSetDescriptorSet(*cmd, sd);
+            if (boundSet != p.set)
+            {
+                nri::SetDescriptorSetDesc sd = {0, p.set, nri::BindPoint::COMPUTE};
+                n.CmdSetDescriptorSet(*cmd, sd);
+                boundSet = p.set;
+            }
+            if (p.pushBytes)
+            {
+                nri::SetRootConstantsDesc rc = {0, p.push, p.pushBytes, 0, nri::BindPoint::COMPUTE};
+                n.CmdSetRootConstants(*cmd, rc);
+            }
             if (timed && !markCount) MarkRaw("begin");
             n.CmdDispatch(*cmd, {p.gx, p.gy, p.gz});
             if (timed) MarkRaw(p.pass->name.c_str());
@@ -1305,7 +1360,7 @@ public:
             if (images && descriptorPoolReady)
                 n.CmdSetDescriptorPool(*cmd, *pools[slot]);
         }
-        boundPass = nullptr;  // the networks set their own pipelines on the native list
+        boundPass = boundLayout = boundSet = nullptr;  // the networks set their own pipelines (and D3D12 descriptor heaps) on the native list
         for (uint32_t i = 0; i < count; ++i)
             for (uint32_t k = 0; k < 2; ++k)
             {
@@ -1407,38 +1462,38 @@ public:
 
 TexN::~TexN() { if (srv) dev->n.DestroyDescriptor(srv); if (uav) dev->n.DestroyDescriptor(uav); if (tex) dev->n.DestroyTexture(tex); }
 BufN::~BufN() { if (srv) dev->n.DestroyDescriptor(srv); if (uav) dev->n.DestroyDescriptor(uav); if (buf) dev->n.DestroyBuffer(buf); }
-PassN::~PassN() { if (pipeline) dev->n.DestroyPipeline(pipeline); if (layout) dev->n.DestroyPipelineLayout(layout); }
+PassN::~PassN() { if (pipeline) dev->n.DestroyPipeline(pipeline); }
+LayoutN::~LayoutN() { if (layout) dev->n.DestroyPipelineLayout(layout); }
 
 bool PassN::Dispatch(const Bind* binds, uint32_t count, uint32_t gx, uint32_t gy, uint32_t gz)
 {
     DevN& d = *dev;
+    LayoutN& L = *shared;
     d.PrepareDescriptorPool();
-    nri::DescriptorSet* set = nullptr;
-    if (!NRI_OK(d.n.AllocateDescriptorSets(*d.pools[d.slot], *layout, 0, &set, 1, 0))) return Log("%s: out of descriptor sets", name.c_str()), false;
     constexpr size_t kMaxBindings = 96;  // a batched pass binds its per-timestep resources once a timestep
-    if (bindings.size() > kMaxBindings) return Log("%s: %zu bindings", name.c_str(), bindings.size()), false;
-    nri::Descriptor*               ds[kMaxBindings];
-    nri::UpdateDescriptorRangeDesc up[kMaxBindings];
+    if (L.all.size() > kMaxBindings) return Log("%s: %zu bindings", name.c_str(), L.all.size()), false;
     const Bind* supplied[kMaxBindings] = {};
+    const Bind* push = nullptr;
     for (uint32_t i = 0; i < count; ++i)
     {
         const uint32_t binding = binds[i].binding;
-        if (binding < kMaxBindings && !supplied[binding])
-            supplied[binding] = &binds[i];
+        if (binds[i].push) push = &binds[i];
+        else if (binding < kMaxBindings && !supplied[binding]) supplied[binding] = &binds[i];
     }
     const auto find = [&](uint32_t binding) -> const Bind* {
         if (binding < kMaxBindings) return supplied[binding];
         for (uint32_t i = 0; i < count; ++i)
-            if (binds[i].binding == binding) return &binds[i];
+            if (!binds[i].push && binds[i].binding == binding) return &binds[i];
         return nullptr;
     };
+    if (L.pushBytes && (!push || push->size != L.pushBytes || push->size > 16)) return Log("%s: root constants", name.c_str()), false;
     // Join the group unless a binding conflicts with an earlier dispatch.
     const uint32_t serial = ++d.dispatchSerial;
     bool conflict = !d.grouping;
     for (size_t i = 0; i < bindings.size() && !conflict; ++i)
     {
         const ShaderBinding& b = bindings[i];
-        if (b.kind == BindKind::Sampler || b.kind == BindKind::Cbv) continue;
+        if (b.kind == BindKind::Sampler || b.kind == BindKind::Cbv || b.kind == BindKind::Push) continue;
         const Bind* f = find(b.binding);
         if (!f) continue;
         const bool w = b.kind == BindKind::UavTexture || b.kind == BindKind::UavBuffer;
@@ -1450,40 +1505,86 @@ bool PassN::Dispatch(const Bind* binds, uint32_t count, uint32_t gx, uint32_t gy
         if (g != d.group) g = d.group, gw = false;
         gw = gw || w, disp = serial;
     };
-    for (size_t i = 0; i < bindings.size(); ++i)
+    // Its own bindings' states (the layout's other passes' bindings are in the set, not used here).
+    for (const ShaderBinding& b : bindings)
     {
-        const ShaderBinding& b = bindings[i];
-        const Bind* f = b.kind == BindKind::Sampler ? nullptr : find(b.binding);
-        if (b.kind == BindKind::Sampler) ds[i] = b.binding >= 1000 && b.binding < 1004 ? d.samplers[b.binding - 1000] : nullptr;
-        else if (!f) return Log("%s: binding %u unbound", name.c_str(), b.binding), false;
-        else if (b.kind == BindKind::Cbv)
-        {
-            if (!f->data || f->size > kConstantStride || d.usedConstants >= kConstants) return Log("%s: constants", name.c_str()), false;
-            const uint32_t k = d.slot * kConstants + d.usedConstants++;
-            memcpy(d.map + size_t(k) * kConstantStride, f->data, f->size);
-            ds[i] = d.cbv[k];
-        }
-        else if (f->buffer)
+        if (b.kind == BindKind::Sampler || b.kind == BindKind::Cbv || b.kind == BindKind::Push) continue;
+        const Bind* f = find(b.binding);
+        if (!f) return Log("%s: binding %u unbound", name.c_str(), b.binding), false;
+        const bool w = b.kind == BindKind::UavTexture || b.kind == BindKind::UavBuffer;
+        if (f->buffer)
         {
             auto& x = static_cast<const BufN&>(*f->buffer);
-            const bool w = b.kind == BindKind::UavBuffer;
             d.To(x, w ? nri::AccessBits::SHADER_RESOURCE_STORAGE : nri::AccessBits::SHADER_RESOURCE, nri::StageBits::COMPUTE_SHADER);
             mark(x.group, x.dispatch, x.groupWrite, w);
-            ds[i] = w ? x.uav : x.srv;
         }
         else if (f->texture)
         {
             auto& x = static_cast<const TexN&>(*f->texture);
-            const bool w = b.kind == BindKind::UavTexture;
             d.To(x, w ? kUav : kSrv);
             mark(x.group, x.dispatch, x.groupWrite, w);
-            ds[i] = w ? x.uav : x.srv;
         }
-        if (!ds[i]) return Log("%s: no view for binding %u", name.c_str(), b.binding), false;
-        up[i] = {set, uint32_t(i), 0, &ds[i], 1};
     }
-    d.n.UpdateDescriptorRanges(up, uint32_t(bindings.size()));
-    d.pending.push_back({this, set, gx, gy, gz});
+    // The descriptor set: the last one of this layout again if it was made in this recording from the same bindings (resources and
+    // constants' bytes); else a new one.
+    bool same = L.set && L.value == d.slotValue[d.slot] && L.binds.size() == L.all.size();
+    for (size_t i = 0, at = 0; i < L.all.size() && same; ++i)
+    {
+        const ShaderBinding& b = L.all[i];
+        if (b.kind == BindKind::Sampler) continue;
+        const Bind* f = find(b.binding);
+        const LayoutN::Saved& s = L.binds[i];
+        if (!f) return Log("%s: binding %u unbound", name.c_str(), b.binding), false;
+        if (b.kind == BindKind::Cbv)
+            same = s.size == f->size && f->data && !memcmp(L.data.data() + at, f->data, f->size), at += s.size;
+        else
+            same = s.resource == (f->texture ? static_cast<const void*>(f->texture) : static_cast<const void*>(f->buffer)) && s.asUint == f->asUint;
+    }
+    nri::DescriptorSet* set = L.set;
+    if (!same)
+    {
+        L.set = nullptr;
+        if (!NRI_OK(d.n.AllocateDescriptorSets(*d.pools[d.slot], *layout, 0, &set, 1, 0))) return Log("%s: out of descriptor sets", name.c_str()), false;
+        nri::Descriptor*               ds[kMaxBindings];
+        nri::UpdateDescriptorRangeDesc up[kMaxBindings];
+        L.binds.resize(L.all.size()), L.data.clear();
+        for (size_t i = 0; i < L.all.size(); ++i)
+        {
+            const ShaderBinding& b = L.all[i];
+            const Bind* f = b.kind == BindKind::Sampler ? nullptr : find(b.binding);
+            L.binds[i] = {b.binding, nullptr, false, 0};
+            if (b.kind == BindKind::Sampler) ds[i] = b.binding >= 1000 && b.binding < 1004 ? d.samplers[b.binding - 1000] : nullptr;
+            else if (!f) return Log("%s: binding %u unbound", name.c_str(), b.binding), false;
+            else if (b.kind == BindKind::Cbv)
+            {
+                if (!f->data || f->size > kConstantStride || d.usedConstants >= kConstants) return Log("%s: constants", name.c_str()), false;
+                const uint32_t k = d.slot * kConstants + d.usedConstants++;
+                memcpy(d.map + size_t(k) * kConstantStride, f->data, f->size);
+                ds[i] = d.cbv[k];
+                L.binds[i].size = f->size;
+                L.data.insert(L.data.end(), static_cast<const uint8_t*>(f->data), static_cast<const uint8_t*>(f->data) + f->size);
+            }
+            else if (f->buffer)
+            {
+                auto& x = static_cast<const BufN&>(*f->buffer);
+                ds[i] = b.kind == BindKind::UavBuffer ? x.uav : x.srv;
+                L.binds[i].resource = f->buffer;
+            }
+            else if (f->texture)
+            {
+                auto& x = static_cast<const TexN&>(*f->texture);
+                ds[i] = b.kind == BindKind::UavTexture ? x.uav : x.srv;
+                L.binds[i].resource = f->texture, L.binds[i].asUint = f->asUint;
+            }
+            if (!ds[i]) return Log("%s: no view for binding %u", name.c_str(), b.binding), false;
+            up[i] = {set, uint32_t(i), 0, &ds[i], 1};
+        }
+        d.n.UpdateDescriptorRanges(up, uint32_t(L.all.size()));
+        L.set = set, L.value = d.slotValue[d.slot];
+    }
+    DevN::Pending p = {this, set, gx, gy, gz, push ? uint32_t(push->size) : 0u, {}};
+    if (push) memcpy(p.push, push->data, push->size);
+    d.pending.push_back(p);
     if (!d.grouping) d.Drain();
     return true;
 }

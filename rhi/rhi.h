@@ -16,10 +16,10 @@ enum class Format : uint32_t
     Unknown, R8Unorm, RG16Float, R32Float, R32Uint, RGBA8Unorm, RGBA8Snorm, BGRA8Unorm, RGBA16Float, RGB10A2Unorm, RG11B10Float, Native
 };
 
-enum class BindKind : uint32_t { Cbv, SrvTexture, UavTexture, SrvBuffer, UavBuffer, Sampler };
+enum class BindKind : uint32_t { Cbv, SrvTexture, UavTexture, SrvBuffer, UavBuffer, Sampler, Push };
 struct ShaderBinding
 {
-    uint32_t binding;
+    uint32_t binding;  // Push: the root (push) constants' size in bytes
     BindKind kind;
 };
 struct Shader
@@ -71,10 +71,12 @@ struct Bind
     const Buffer*  buffer  = nullptr;
     const void*    data    = nullptr;
     size_t         size    = 0;
+    bool           push    = false;  // data: the root (push) constants, copied when the dispatch is recorded (16 bytes at most)
     static Bind Tex(uint32_t b, const Texture& t) { Bind x; x.binding = b, x.texture = &t; return x; }
     static Bind Uint(uint32_t b, const Texture& t) { Bind x; x.binding = b, x.texture = &t, x.asUint = true; return x; }
     static Bind Buf(uint32_t b, const Buffer& f) { Bind x; x.binding = b, x.buffer = &f; return x; }
     static Bind Data(uint32_t b, const void* d, size_t s) { Bind x; x.binding = b, x.data = d, x.size = s; return x; }
+    static Bind Push(const void* d, size_t s) { Bind x; x.binding = ~0u, x.data = d, x.size = s, x.push = true; return x; }
 };
 
 // What the GPU has (and the host enabled), as far as NFRUX picks its code by it.
@@ -117,6 +119,15 @@ public:
     virtual std::unique_ptr<Texture> CreateTextureLike(const ExternalImage& image, uint32_t width, uint32_t height, bool storage = false) = 0;
     virtual std::unique_ptr<Buffer>  CreateBuffer(uint64_t size) = 0;
     virtual std::unique_ptr<Pass>    CreatePass(const Shader& shader) = 0;
+    // Passes with one pipeline layout and descriptor set layout (the union of their bindings: a binding number has one kind in all
+    // of them). A dispatch whose bindings (all of the union's, and the constants' bytes) are those of the last dispatch of any of
+    // them in the same recording uses that descriptor set again; only the root constants (Bind::Push) differ.
+    virtual bool CreatePasses(const Shader* const* shaders, uint32_t count, std::unique_ptr<Pass>* out)
+    {
+        for (uint32_t i = 0; i < count; ++i)
+            if (!(out[i] = CreatePass(*shaders[i]))) return false;
+        return true;
+    }
     virtual std::unique_ptr<Network> CreateNetwork(uint32_t width, uint32_t height, std::string* error) = 0;
 
     virtual bool DropRung() = 0;  // the next network is made one rung lower; false: there is none

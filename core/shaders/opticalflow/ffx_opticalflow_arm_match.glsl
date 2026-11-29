@@ -31,6 +31,11 @@
 
 #include "ffx_opticalflow_arm_common.h"
 
+// The level (a root constant, NFRUX_LEVEL_PUSH): its texels and first row, and the coarser level's texels.
+#define LEVEL_DIMS NFRUX_DIMS(NFRUX_LEVEL)
+#define LEVEL_ROW  NFRUX_ROW(NFRUX_LEVEL)
+#define COARSE_DIMS (NFRUX_LEVEL < 5 ? ubo._Levels[min(NFRUX_LEVEL, 4)].xy : FfxInt32x2(0))  // the coarser level's (none at level 5)
+
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 1)        uniform texture2D r_pyramid_tm1;  // template
@@ -59,10 +64,10 @@ shared float     sWf[kW * kW];
 FfxUInt32 ArmWarpTexel(const FfxInt32x2 pos)
 {
     FfxFloat32x2 flow = FfxFloat32x2(0.0f);
-    if (ubo._CoarseDims.x > 0)
-        flow = FfxFloat32x2(f16vec2(ArmBilinear(r_arm_flow, 0, ubo._CoarseDims, (FfxFloat32x2(pos) + 0.5f) * 0.5f).xy * 2.0f));
+    if (COARSE_DIMS.x > 0)
+        flow = FfxFloat32x2(f16vec2(ArmBilinear(r_arm_flow, 0, COARSE_DIMS, (FfxFloat32x2(pos) + 0.5f) * 0.5f).xy * 2.0f));
     precise FfxFloat32x2 src = FfxFloat32x2(pos) + 0.5f + flow;
-    const FfxFloat32     w   = ArmBilinear(r_pyramid_tp1, ubo._LevelRow, ubo._LevelDims, src).x;
+    const FfxFloat32     w   = ArmBilinear(r_pyramid_tp1, LEVEL_ROW, LEVEL_DIMS, src).x;
     return ArmQuantize(w);
 }
 
@@ -74,13 +79,13 @@ void main()
     const FfxInt32x2 lid  = FfxInt32x2(gl_LocalInvocationID.xy);
     const FfxInt32   li   = lid.y * 8 + lid.x;
     for (FfxInt32 k = li; k < kT * kT; k += 64)
-        sT[k] = float(ArmU8Zero(r_pyramid_tm1, ubo._LevelRow, ubo._LevelDims, base - ARM_BLOCK_R + FfxInt32x2(k % kT, k / kT)));
+        sT[k] = float(ArmU8Zero(r_pyramid_tm1, LEVEL_ROW, LEVEL_DIMS, base - ARM_BLOCK_R + FfxInt32x2(k % kT, k / kT)));
     for (FfxInt32 k = li; k < kF * kF; k += 64)
-        sTf[k] = ArmTexel(r_pyramid_tm1, ubo._LevelRow, ubo._LevelDims, base - ARM_BLOCK_R - 1 + FfxInt32x2(k % kF, k / kF));
+        sTf[k] = ArmTexel(r_pyramid_tm1, LEVEL_ROW, LEVEL_DIMS, base - ARM_BLOCK_R - 1 + FfxInt32x2(k % kF, k / kF));
     for (FfxInt32 k = li; k < kW * kW; k += 64)
     {
         const FfxInt32x2 p   = base - ARM_BLOCK_R - SR + FfxInt32x2(k % kW, k / kW);
-        const bool       off = any(lessThan(p, FfxInt32x2(0))) || any(greaterThanEqual(p, ubo._LevelDims));
+        const bool       off = any(lessThan(p, FfxInt32x2(0))) || any(greaterThanEqual(p, LEVEL_DIMS));
         float v = 0.0f, u = 0.0f;
         if (!off)
         {
@@ -146,7 +151,7 @@ void main()
         barrier();
     }
     const FfxUInt32 cost = FfxUInt32(best) >> 6;
-    if (any(greaterThanEqual(pos, ubo._LevelDims)))
+    if (any(greaterThanEqual(pos, LEVEL_DIMS)))
         return;
     imageStore(rw_arm_match, pos, FfxUInt32x4(cost, 0u, 0u, 0u));
 
@@ -163,7 +168,7 @@ void main()
         precise float16_t f    = float16_t(sTf[tf]);
         precise float16_t dfx  = (float16_t(sTf[tf + 1]) - float16_t(sTf[tf - 1])) * float16_t(0.5);
         precise float16_t dfy  = (float16_t(sTf[tf + kF]) - float16_t(sTf[tf - kF])) * float16_t(0.5);
-        const float16_t   in_  = any(lessThan(bpos, FfxInt32x2(0))) || any(greaterThanEqual(bpos, ubo._LevelDims)) ? float16_t(0.0) : float16_t(1.0);
+        const float16_t   in_  = any(lessThan(bpos, FfxInt32x2(0))) || any(greaterThanEqual(bpos, LEVEL_DIMS)) ? float16_t(0.0) : float16_t(1.0);
         f *= in_, dfx *= in_, dfy *= in_;
         a += dfx * dfx;
         b += dfx * dfy;
@@ -182,7 +187,7 @@ void main()
         sub = mix(sub, FfxFloat32x2(0.0f), greaterThanEqual(abs(sub), FfxFloat32x2(1.0f)));
     }
     f16vec2 flow = f16vec2(intFlow) - f16vec2(sub);
-    if (ubo._CoarseDims.x > 0)  // the upscaled flow mv_process_and_warp.comp keeps
-        flow += f16vec2(ArmBilinear(r_arm_flow, 0, ubo._CoarseDims, (FfxFloat32x2(pos) + 0.5f) * 0.5f).xy * 2.0f);
+    if (COARSE_DIMS.x > 0)  // the upscaled flow mv_process_and_warp.comp keeps
+        flow += f16vec2(ArmBilinear(r_arm_flow, 0, COARSE_DIMS, (FfxFloat32x2(pos) + 0.5f) * 0.5f).xy * 2.0f);
     imageStore(rw_arm_sub, pos, FfxFloat32x4(FfxFloat32x2(flow), 0.0f, 0.0f));
 }

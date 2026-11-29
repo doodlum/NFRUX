@@ -20,6 +20,12 @@
 
 #include "ffx_opticalflow_arm_common.h"
 
+// The level (a root constant, NFRUX_LEVEL_PUSH): its texels and first row, and the finer level's that it is made from.
+#define LEVEL_DIMS NFRUX_DIMS(NFRUX_LEVEL)
+#define LEVEL_ROW  NFRUX_ROW(NFRUX_LEVEL)
+#define FINER_DIMS NFRUX_DIMS(NFRUX_LEVEL - 1)
+#define FINER_ROW  NFRUX_ROW(NFRUX_LEVEL - 1)
+
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 1)     uniform texture2D r_color_tp1;
@@ -48,22 +54,22 @@ FfxUInt32 FromColour(FfxInt32x2 base)
 
 FfxUInt32 Finer(FfxInt32x2 p)  // the level before, clamped
 {
-    p = clamp(p, FfxInt32x2(0), ubo._CoarseDims - FfxInt32x2(1));
-    return ArmU8(imageLoad(rw_pyramid_tp1, FfxInt32x2(p.x, ubo._CoarseRow + p.y)).x);
+    p = clamp(p, FfxInt32x2(0), FINER_DIMS - FfxInt32x2(1));
+    return ArmU8(imageLoad(rw_pyramid_tp1, FfxInt32x2(p.x, FINER_ROW + p.y)).x);
 }
 
 void main()
 {
     const FfxInt32x2 pos = FfxInt32x2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pos, ubo._LevelDims)))
+    if (any(greaterThanEqual(pos, LEVEL_DIMS)))
         return;
     FfxUInt32 v;
-    if (ubo._Level == 1)
+    if (NFRUX_LEVEL == 1)
         v = FromColour(pos * 2);
     else
     {
-        const bool       padX = ubo._CoarseDims.x != ubo._LevelDims.x * 2, padY = ubo._CoarseDims.y != ubo._LevelDims.y * 2;
-        const FfxInt32x2 edge = FfxInt32x2(padX ? ubo._LevelDims.x - 2 : ubo._LevelDims.x - 1, padY ? ubo._LevelDims.y - 2 : ubo._LevelDims.y - 1);
+        const bool       padX = FINER_DIMS.x != LEVEL_DIMS.x * 2, padY = FINER_DIMS.y != LEVEL_DIMS.y * 2;
+        const FfxInt32x2 edge = FfxInt32x2(padX ? LEVEL_DIMS.x - 2 : LEVEL_DIMS.x - 1, padY ? LEVEL_DIMS.y - 2 : LEVEL_DIMS.y - 1);
         const FfxInt32x2 base = min(pos, edge) * 2 - 1;
         const FfxUInt32  w[4] = {1u, 3u, 3u, 1u};
         FfxUInt32        sum  = 0u;
@@ -72,5 +78,5 @@ void main()
                 sum += w[x] * w[y] * Finer(base + FfxInt32x2(x, y));
         v = (sum + 32u) / 64u;
     }
-    imageStore(rw_pyramid_tp1, FfxInt32x2(pos.x, ubo._LevelRow + pos.y), FfxFloat32x4(FfxFloat32(v) / 255.0f, 0.0f, 0.0f, 0.0f));
+    imageStore(rw_pyramid_tp1, FfxInt32x2(pos.x, LEVEL_ROW + pos.y), FfxFloat32x4(FfxFloat32(v) / 255.0f, 0.0f, 0.0f, 0.0f));
 }
