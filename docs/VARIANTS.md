@@ -70,8 +70,8 @@ Numbered so commits and reports can refer to them. Close one by linking the chan
 
 1. **Vulkan at 1080p and below (RTX 4070).** Closed at 1080p, open below it. With Arm's 16-channel network and the Steam Deck merge (RESULTS,
    "Arm's NFRU v2 weights", 2026-11-29) 1080p 2x / 6x is 0.87 / 2.28 ms against the fastest competing frame generator we measure at
-   0.88 / 2.55 (was 1.11 / 2.99 at 0.0.1, 0.92 / 2.59 at 0.0.2; noise about 0.02-0.05). 720p-class 2x was 0.73 against 0.51 at 0.0.2 and is
-   not re-measured. The breakdown that follows is 0.0.2's. GPU time a frame at 1080p 2x is 0.63 ms (was 0.73): network 0.18, optical flow 0.155 (12 dispatches, the level-2 match 0.045),
+   0.88 / 2.55 (was 1.11 / 2.99 at 0.0.1, 0.92 / 2.59 at 0.0.2; noise about 0.02-0.05). 720p-class (1280x701) 2x is 0.68 against 0.51 (0.0.2:
+   0.72): the fixed cost of a frame (flow, passes, submission) dominates at small sizes. The breakdown that follows is 0.0.2's. GPU time a frame at 1080p 2x is 0.63 ms (was 0.73): network 0.18, optical flow 0.155 (12 dispatches, the level-2 match 0.045),
    composite with the history store 0.086, motion vectors 0.10, preprocess 0.05, output copy 0.027. The 0.15 ms over D3D12 (0.77) at the same
    size is now accounted for: the CUDA kernels and their copies 0.04 more through VK_NVX_binary_import and vkCmdCopyBufferToImage, the output
    copy (D3D12 writes frame 1 into the host's output; a Vulkan output's usage is not known), slower downsample passes, about 0.03 a recording

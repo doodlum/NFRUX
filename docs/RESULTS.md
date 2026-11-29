@@ -869,7 +869,17 @@ that clip itself: a small real cost of the reference design on near-static conte
 trained with the old read.
 
 A14: NFRUX's LPIPS is below Arm's as released (no prior) at every multiplier (2x .0393 / .0394, 3x .0322 / .0328, 4x .0372 / .0379, 5x
-.0589 / .0632, 6x .0371 / .0386), and equal to Arm with the prior within .0004.
+.0589 / .0632, 6x .0371 / .0386), and equal to Arm with the prior within .0004. Re-run with the fix in ng-model-gym itself (not a patch
+module): the same numbers to the last digit.
+
+720p-class (`ngx_harness --time`, v0.0.2 and this commit alternated, 4 runs each, medians, ms a rendered frame):
+
+| | 1280x720 2x / 6x | 1280x701 2x |
+|---|---|---|
+| D3D12 v0.0.2 / now | 0.62 / 1.99 -> 0.59 / 1.78 | 0.61 -> 0.58 |
+| Vulkan v0.0.2 / now | 0.73 / 2.20 -> 0.70 / 1.84 | 0.72 -> 0.68 |
+
+At 1280x701 2x Vulkan is still well above the fastest competing frame generator we measure (0.51): VARIANTS gap 1 stays open below 1080p.
 
 Timing, `ngx_harness --time` (ms a rendered frame, each evaluate submitted and waited for; the automatic rung, CUDA on both APIs; the
 three DLLs alternated, 4 runs each in two sessions, medians): v0.0.2 (7792c3a), the Steam Deck merge alone (2412568, v15 weights),
