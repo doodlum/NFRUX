@@ -1185,7 +1185,8 @@ public:
         bool real = false;
         for (uint32_t i = 0; i < count; ++i) real = real || static_cast<NetN&>(*nets[i]).width > 64;
         if (real && !ran) ran = true, firstRun = finished;
-        if (real && Env("NFRUX_TEST_DIE_AT_RUN")) TerminateProcess(GetCurrentProcess(), 99);  // as a driver crash would
+        static const bool die = Env("NFRUX_TEST_DIE_AT_RUN") != nullptr;  // tests: set before the process starts
+        if (real && die) TerminateProcess(GetCurrentProcess(), 99);  // as a driver crash would
         Drain();
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -1521,7 +1522,8 @@ static void STDMETHODCALLTYPE LoggedBarrier(ID3D12GraphicsCommandList* l, UINT n
 }
 void LogBarriers(ID3D12GraphicsCommandList* list)
 {
-    if (g_barrier || !Env("NFRUX_TEST_D3D12_MESSAGES")) return;
+    static const bool on = Env("NFRUX_TEST_D3D12_MESSAGES") != nullptr;  // read once: this runs at every recording
+    if (g_barrier || !on) return;
     void** v = *reinterpret_cast<void***>(list);
     DWORD old;
     if (!VirtualProtect(&v[26], 8, PAGE_READWRITE, &old)) return;

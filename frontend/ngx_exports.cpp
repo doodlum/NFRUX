@@ -212,7 +212,11 @@ Rect GetRect(NgxParameter* p, const char (&name)[N])
         strcpy(suffix, value);
         return uint32_t(Int(p, key));
     };
-    return {field("SubrectBaseX"), field("SubrectBaseY"), field("SubrectWidth"), field("SubrectHeight")};
+    // The size first: without one (most images, most hosts) the base is read nowhere (Whole, RegionOf, put), so it is not asked for.
+    Rect r;
+    r.w = field("SubrectWidth"), r.h = field("SubrectHeight");
+    if (r.w || r.h) r.x = field("SubrectBaseX"), r.y = field("SubrectBaseY");
+    return r;
 }
 // The states the host's images were tagged with (the loader's, NFRUX_NoteState). Else the guide's NON_PIXEL_SHADER_RESOURCE.
 std::mutex g_stateMutex;
@@ -293,13 +297,10 @@ EvalInputs Read(NgxParameter* p, bool vk)
     in.count = uint32_t(std::max(1, Int(p, "DLSSG.MultiFrameCount", 1)));
     if (auto* m = static_cast<const float*>(Ptr(p, "DLSSG.CameraViewToClip"))) memcpy(in.viewToClip, m, 64);
     if (auto* m = static_cast<const float*>(Ptr(p, "DLSSG.ClipToPrevClip"))) memcpy(in.clipToPrevClip, m, 64), in.hasClipToPrevClip = true;
-    const char axis[3] = {'X', 'Y', 'Z'};
+    static const char* const kCamera[4][3] = {{"DLSSG.CameraPosX", "DLSSG.CameraPosY", "DLSSG.CameraPosZ"}, {"DLSSG.CameraUpX", "DLSSG.CameraUpY", "DLSSG.CameraUpZ"},
+                                              {"DLSSG.CameraRightX", "DLSSG.CameraRightY", "DLSSG.CameraRightZ"}, {"DLSSG.CameraFwdX", "DLSSG.CameraFwdY", "DLSSG.CameraFwdZ"}};
     for (int k = 0; k < 3; ++k)
-    {
-        const std::string a(1, axis[k]);
-        in.pos[k] = Float(p, ("DLSSG.CameraPos" + a).c_str()), in.up[k] = Float(p, ("DLSSG.CameraUp" + a).c_str());
-        in.right[k] = Float(p, ("DLSSG.CameraRight" + a).c_str()), in.fwd[k] = Float(p, ("DLSSG.CameraFwd" + a).c_str());
-    }
+        in.pos[k] = Float(p, kCamera[0][k]), in.up[k] = Float(p, kCamera[1][k]), in.right[k] = Float(p, kCamera[2][k]), in.fwd[k] = Float(p, kCamera[3][k]);
     return in;
 }
 bool ConvertInterop(Vkd3dInterop& interop, EvalInputs& in)
