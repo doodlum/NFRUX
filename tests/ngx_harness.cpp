@@ -1282,9 +1282,9 @@ static void Time(Api& a, uint32_t w, uint32_t h, uint32_t gen)
         if (i == 159) differs = a.Read(*out) != src[i % 4];
     }
     printf("  %ux%u %ux:", w, h, gen + 1);
-    for (auto& v : ms) std::sort(v.begin(), v.end()), printf(" %.2f", v[v.size() / 2]);
+    for (auto& v : ms) std::sort(v.begin(), v.end()), printf(" %.3f", v[v.size() / 2]);  // three places: a change of a few us is to be seen
     std::sort(cpu.begin(), cpu.end());
-    printf(" ms (each evaluate, then all; medians); calls %.2f ms CPU%s\n", cpu[cpu.size() / 2], differs ? "" : "  OUTPUT IS THE BACK BUFFER");
+    printf(" ms (each evaluate, then all; medians); calls %.3f ms CPU%s\n", cpu[cpu.size() / 2], differs ? "" : "  OUTPUT IS THE BACK BUFFER");
     a.Release(f);
 }
 static void Vram(Api& a)
