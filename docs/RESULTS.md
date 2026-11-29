@@ -848,15 +848,28 @@ A3 (`tests/quality_reference.py`, test_new, 4 pairs a clip, D3D12 shipped build;
 | | 2x | 3x | 4x | 5x | 6x |
 |---|---|---|---|---|---|
 | NFRUX PSNR / LPIPS | 38.17 / .0393 | 38.64 / .0322 | 40.55 / .0372 | 33.83 / .0589 | 36.84 / .0371 |
-| torch, Arm with prior | 38.05 / .0395 | 38.94 / .0320 | 40.56 / .0368 | 33.75 / .0589 | 36.76 / .0371 |
-| Arm as released (no prior) | 38.05 / .0395 | 38.79 / .0328 | 40.52 / .0374 | 33.44 / .0637 | 36.52 / .0387 |
-| gap to torch | +0.12 | **-0.30** | -0.01 | +0.08 | +0.08 |
+| torch, Arm with prior | 38.15 / .0394 | 38.70 / .0321 | 40.58 / .0372 | 33.90 / .0585 | 36.83 / .0371 |
+| Arm as released (no prior) | 38.15 / .0394 | 38.60 / .0328 | 40.55 / .0379 | 33.64 / .0632 | 36.60 / .0386 |
+| gap to torch | +0.02 | -0.06 | -0.03 | -0.07 | +0.01 |
 
-A3 is met at 2x, 4x, 5x and 6x and **missed at 3x** (-0.30 dB, limit 0.2). The 3x deficit is one near-static clip, race_spaceship_002, at
-55-56 dB in torch (under half an 8-bit code): its three pairs are the three worst frames (-3.2 to -3.8 dB); per-frame medians are -0.04
-and +0.03, and on the 30 3x pairs under 45 dB NFRUX is 0.09 dB above torch (31.25 / 31.16). The numbers are those of the scorecard's
-20-channel Arm DLL to the last digit. The v15 DLL missed there by 0.19 in the scorecard's run; v1 met it on 2026-11-26. Not yet explained.
-A14: NFRUX's LPIPS is below Arm's as released (no prior) at every multiplier, and equal to Arm with the prior within .0004.
+A3 is met at every multiplier (limit 0.2 dB). The torch rows are from the corrected reference (below); NFRUX's bytes did not change.
+
+The first run missed 3x by 0.30 dB (torch 38.05 / 38.94 / 40.56 / 33.75 / 36.76 at 2x-6x; Arm as released 38.05 / 38.79 / 40.52 /
+33.44 / 36.52). The whole deficit was one near-static clip, race_spaceship_002 (55-56 dB), whose three pairs were the three worst frames
+(-3.2 to -3.8 dB). Cause: the torch pipeline, not NFRUX. Without the colour downsample (display under 1.5x the lane: here 1280x720 over a
+960x540 lane), the SDK's preprocess reads the full-resolution colour at floor(warp_uv x colour size), and so does NFRUX
+(`interpolator.cpp`, preprocess pass). The torch pipeline instead took a lane-resolution copy and read it at floor(warp_uv x lane). The two
+differ where a lane pixel's centre falls on a display-pixel edge (lane column or row 3k+1 at 4/3): the 0.001-pixel offset every scattered
+motion vector carries puts the previous-frame and current-frame reads on opposite sides of that edge in NFRUX and on the same pixel in torch.
+On the spaceship's silhouette against black that moved the network's weight towards the current frame, which costs most at t = 1/3.
+Evidence: an exact int8 emulation of Arm's graph matches NFRUX's network outputs on 100% of values from NFRUX's own input; the inputs'
+motion-warped colour channels differed on 11-13% of pixels, 95% of them on lane rows or columns 3k+1. The torch pipeline now reads the
+colour the SDK's way (ng-model-gym `usecases/nfru_mfg/pipeline.py`, prepare_pair and preprocess). The SDK's read costs torch about 3 dB on
+that clip itself: a small real cost of the reference design on near-static content, which NFRUX keeps for now. The fine-tunes v1 and v15 were
+trained with the old read.
+
+A14: NFRUX's LPIPS is below Arm's as released (no prior) at every multiplier (2x .0393 / .0394, 3x .0322 / .0328, 4x .0372 / .0379, 5x
+.0589 / .0632, 6x .0371 / .0386), and equal to Arm with the prior within .0004.
 
 Timing, `ngx_harness --time` (ms a rendered frame, each evaluate submitted and waited for; the automatic rung, CUDA on both APIs; the
 three DLLs alternated, 4 runs each in two sessions, medians): v0.0.2 (7792c3a), the Steam Deck merge alone (2412568, v15 weights),
