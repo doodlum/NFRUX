@@ -1,18 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 // SPDX-License-Identifier: Apache-2.0
 // Arm's joint bilateral filter with its neighbourhoods read from shared memory, the same values
-// in the same order (so the same result): the workgroup's 12 x 12 tile of TM1's texels and the median flow, and at the
-// last level the hint-warped TP1, each loaded or computed once into shared memory, where each texel's 5x5 filter and
-// hint SAD read them 25 times (the hint's warp a bilinear sample and a hint fetch each).
+// in the same order (so the same result): the workgroup's 12 x 12 tile of TM1's texels and the median flow, each loaded
+// once into shared memory, where each texel's 5x5 filter reads them 25 times.
 // Ported from Arm's ML Emulation Layer for Vulkan (github.com/arm/ai-ml-emulation-layer-for-vulkan, Apache-2.0).
 //
 // The median filter (step 3) is taken here too, into shared memory, from the match's flow (a 14 x 14 tile): one dispatch less a level.
 //
 // FFX_OF_IMAGE=arm (ffx_opticalflow_arm_common.h), per level, step 4 of 4: the layer's bilateral_filter.comp, a 5x5
 // filter of the flow weighted by TM1's intensity differences, which the next finer level warps by. At the last level
-// (level 2) also the hint (the layer's dense_warp.comp, block_match_of.comp's RAW_SAD and mv_replace.comp): TP1
-// warped by the hint flow, the 5x5 SAD of TM1 against that, and where it is lower than the match's the hint is the
-// flow; else the filtered flow, in colour pixels (x 4).
+// (level 2) the filtered flow is the output, in colour pixels (x 4). No hint: the nfru-mfg branch creates the flow without
+// one (FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS off by default), so the layer runs no mv_replace.comp.
 
 #version 450
 #extension GL_EXT_shader_8bit_storage : require
@@ -38,11 +36,9 @@
 layout (local_size_x = GROUP, local_size_y = GROUP, local_size_z = 1) in;
 
 layout(set = 0, binding = 1)        uniform texture2D r_pyramid_tm1;
-// Bindings 3-6 are the block match's (one descriptor set and pipeline layout for both passes, all levels: NFRUX_LEVEL_PUSH).
+// Bindings 3, 4 and 6 are the block match's (one descriptor set and pipeline layout for both passes, all levels: NFRUX_LEVEL_PUSH).
 layout(set = 0, binding = 2)        uniform texture2D r_pyramid_tp1;
 layout(set = 0, binding = 8)        uniform texture2D r_arm_sub;    // the match's flow: its 3x3 median (step 3) is taken here
-layout(set = 0, binding = 9)        uniform utexture2D r_arm_match;
-layout(set = 0, binding = 10)       uniform texture2D r_flow_hint;  // the hint, colour pixels per 4x4 cell
 layout(set = 0, binding = 11, rg16f) uniform writeonly image2D rw_arm_flow;
 layout(set = 0, binding = 12, rg16f) uniform writeonly image2D rw_flow;  // optical flow resolution
 
@@ -53,7 +49,6 @@ const float16_t kSpatial               = float16_t(-0.00913);
 shared float      s_tm1[TILE * TILE];   // TM1's texel, clamped to the level (ArmTexel)
 shared f16vec2    s_sub[SUB * SUB];     // the match's flow, clamped to the level
 shared f16vec2    s_med[TILE * TILE];   // the median flow, clamped to the level
-shared FfxUInt32  s_hint[TILE * TILE];  // the last level: TP1 warped by the hint (zero off the level)
 
 #define SORT(a, b)                     \
     {                                  \
@@ -62,17 +57,6 @@ shared FfxUInt32  s_hint[TILE * TILE];  // the last level: TP1 warped by the hin
         a                = lo;         \
         b                = hi;         \
     }
-
-// TP1's level 2 warped by the hint at p (dense_warp.comp), zero off the level as the RAW_SAD reads it.
-FfxUInt32 HintWarped(FfxInt32x2 p)
-{
-    if (any(lessThan(p, FfxInt32x2(0))) || any(greaterThanEqual(p, LEVEL_DIMS)))
-        return 0u;
-    // The hint image is the output's size; past it (the level padded to even) a zero flow.
-    const FfxFloat32x2 hint = all(lessThan(p, ubo._HintDims)) ? texelFetch(r_flow_hint, p, 0).xy : FfxFloat32x2(0.0f);
-    precise FfxFloat32x2 src = FfxFloat32x2(p) + 0.5f + hint * 0.25f;
-    return ArmQuantize(ArmBilinear(r_pyramid_tp1, LEVEL_ROW, LEVEL_DIMS, src).x);
-}
 
 void main()
 {
@@ -85,8 +69,6 @@ void main()
     {
         const FfxInt32x2 k = origin + FfxInt32x2(i % TILE, i / TILE);
         s_tm1[i]           = ArmTexel(r_pyramid_tm1, LEVEL_ROW, LEVEL_DIMS, k);
-        if (last)
-            s_hint[i] = HintWarped(k);
     }
     barrier();
     // The layer's median_filter.comp (what step 3 wrote and this read back): the 3x3 median of each component at the texel clamped to the level,
@@ -133,17 +115,5 @@ void main()
         return;
     }
     filtered *= f16vec2(4.0);
-    FfxUInt32 hintCost = 0u;
-    [[unroll]] for (FfxInt32 i = 0; i < 25; ++i)
-    {
-        // TM1 zero off the level (ArmU8Zero): inside it the clamped texel is the texel.
-        const FfxInt32x2 b  = pos + FfxInt32x2(i % 5, i / 5) - ARM_BLOCK_R;
-        const FfxInt32   t  = (local.y + i / 5) * TILE + local.x + i % 5;
-        const bool       inside = all(greaterThanEqual(b, FfxInt32x2(0))) && all(lessThan(b, LEVEL_DIMS));
-        const FfxUInt32  tm = inside ? ArmU8(s_tm1[t]) : 0u;
-        hintCost += FfxUInt32(abs(FfxInt32(s_hint[t]) - FfxInt32(tm)));
-    }
-    const FfxUInt32 matchCost = texelFetch(r_arm_match, pos, 0).x;
-    const f16vec2   hint      = f16vec2(texelFetch(r_flow_hint, pos, 0).xy);
-    imageStore(rw_flow, pos, FfxFloat32x4(FfxFloat32x2(hintCost < matchCost ? hint : filtered), 0.0f, 0.0f));
+    imageStore(rw_flow, pos, FfxFloat32x4(FfxFloat32x2(filtered), 0.0f, 0.0f));
 }

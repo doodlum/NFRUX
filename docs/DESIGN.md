@@ -58,8 +58,8 @@ Capacity: `kMaxGenerated = 5`, one constant for core, frontend and tests (histor
 own t, the last slots (k > 5, shown just before the real frame) are the back buffer (logged). The reported maximum is 5 (6x); `NFRUX_MAX_FRAMES` (generated frames, 1-5) or nfrux.ini `MaxMultiplier` (2-6) lowers it, the environment winning. What Streamline
 and the host allow on a given GPU is theirs; A4 records it.
 
-Per rendered frame: luma pyramid, hints (camera reprojection of the previous depth, as the SDK; no
-scattered game vectors: measured no gain), optical flow once, reduction to the motion lane (<= 540 rows). Per generated frame: warps, hole fill, 16-channel
+Per rendered frame: luma pyramid, optical flow once (no hint, as the nfru-mfg branch creates it: the hints, a camera
+reprojection of the previous depth, are computed only on a reset, where they stand in for the flow), reduction to the motion lane (<= 540 rows). Per generated frame: warps, hole fill, 16-channel
 tensor, network, inpainting, composite. A batch runs stage by stage; from 3x each stage after the flow is one dispatch for all
 its timesteps (z = timestep, the shaders' `...Batch` variants, `NFRUX_BATCH`): a resource of each timestep's own is bound once a
 timestep, at its binding + 16 x timestep, and picked by the workgroup's z; timesteps 1-4 are in the constants; the warp's

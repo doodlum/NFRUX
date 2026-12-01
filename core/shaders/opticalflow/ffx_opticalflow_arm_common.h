@@ -5,7 +5,7 @@
 // FFX_OF_IMAGE=arm: the optical flow engine of VK_ARM_data_graph_optical_flow as Arm's ML Emulation Layer for Vulkan
 // models it (graph/optical_flow.cpp and graph/shaders/optical_flow/*.comp, Apache-2.0), as NFRU configures it: a
 // 4x4 output grid (estimation ends at level 2), medium performance level (median and joint bilateral filters), the
-// hint enabled, search range 3. Its luma pyramid has levels 1 to 5 (each half the one before, rounded up to even),
+// no hint (the nfru-mfg branch's default), search range 3. Its luma pyramid has levels 1 to 5 (each half the one before, rounded up to even),
 // one under the other in an R8 image (level l from row _LevelRow); its other images hold one level at a time.
 
 #include "ffx_opticalflow_callbacks_glsl.h"

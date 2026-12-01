@@ -172,7 +172,7 @@ struct Interpolator::Impl
     Tex      depthOffsets[2];                  // pairs with the raw depth history
     bool     depthOffsetsReady[2] = {};
     Tex      dynMask[2], depthTm1[2], colorTm1[2], prep[2], reducedMotion, ofColour;
-    Tex      computedMv, flow, pyramid[2], fMatch, fSub, fFlow;
+    Tex      computedMv, flow, pyramid[2], fSub, fFlow;
     bool     pyramidValid = false;
     uint32_t dynCur = 0, depthCur = 0, prepCur = 0, pyrCur = 0;
     uint64_t frame = 0;
@@ -292,7 +292,7 @@ bool Interpolator::Impl::Create(std::string* error)
     if (allInput) tex(reducedMotion, Format::RG16Float, mvLane);
     tex(computedMv, Format::RG16Float, of), tex(flow, Format::RG16Float, of);
     for (auto& t : pyramid) tex(t, Format::R8Unorm, {level[1].width, uint32_t(rows)});
-    tex(unorm8, Format::R8Unorm, {256, 1}), tex(fMatch, Format::R32Uint, level[2]);
+    tex(unorm8, Format::R8Unorm, {256, 1});
     tex(fSub, Format::RG16Float, level[2]), tex(fFlow, Format::RG16Float, level[2]);
     if (!ok)
         return fail("out of memory");
@@ -378,27 +378,31 @@ bool Interpolator::Impl::Pyramid(const Texture& color, int32_t l)  // TP1's leve
     return pyramidP->Dispatch(b, 4, Groups(d.width), Groups(d.height));
 }
 
-// After the hints and all of TP1's pyramid: the flow (levels 5 to 2), or the hints as the flow.
+static bool NoFlowTest()
+{
+    static const bool noFlow = EnvFlag("NFRUX_TEST_NO_FLOW", false);  // cost measurement: the hints as the flow
+    return noFlow;
+}
+// After all of TP1's pyramid: the flow (levels 5 to 2), or the hints as the flow where there is none to compute.
 bool Interpolator::Impl::Match(bool reset)
 {
     const Texture &p1 = *pyramid[pyrCur], &m1 = *pyramid[pyrCur ^ 1];
-    static const bool noFlow = EnvFlag("NFRUX_TEST_NO_FLOW", false);  // cost measurement: the hints as the flow
-    if (!pyramidValid || reset || noFlow)
+    if (!pyramidValid || reset || NoFlowTest())
         dev.CopyTexture(*computedMv, *flow);
     else
     {
-        // The last level writes every texel of the flow (level 2 covers the hints' size): the hints are read where they are.
-        // Both passes take every binding of their shared descriptor set: the match 1-6 (the warp in it: TP1's level and the coarser
-        // flow read for each texel of the search), the filter 1, 2 and 8-12 (the median in it).
+        // The last level writes every texel of the flow (level 2 covers the flow's size).
+        // Both passes take every binding of their shared descriptor set: the match 1-4 and 6 (the warp in it: TP1's level and the
+        // coarser flow read for each texel of the search), the filter 1, 2, 8, 11 and 12 (the median in it).
         const ImageConstants ic = Image();
         int32_t              l  = 5;
-        const Bind b[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fFlow), Bind::Tex(4, *fSub), Bind::Tex(5, *fMatch),
-                          Bind::Tex(6, *unorm8), Bind::Tex(8, *fSub), Bind::Tex(9, *fMatch), Bind::Tex(10, *computedMv), Bind::Tex(11, *fFlow), Bind::Tex(12, *flow),
+        const Bind b[] = {Bind::Data(0, &ic, sizeof(ic)), Bind::Tex(1, m1), Bind::Tex(2, p1), Bind::Tex(3, *fFlow), Bind::Tex(4, *fSub),
+                          Bind::Tex(6, *unorm8), Bind::Tex(8, *fSub), Bind::Tex(11, *fFlow), Bind::Tex(12, *flow),
                           Bind::Push(&l, sizeof(l))};
         for (; l >= 2; --l)
         {
             const uint32_t gx = Groups(level[l].width), gy = Groups(level[l].height);
-            if (!match->Dispatch(b, 13, gx, gy) || !bilateral->Dispatch(b, 13, gx, gy))
+            if (!match->Dispatch(b, uint32_t(std::size(b)), gx, gy) || !bilateral->Dispatch(b, uint32_t(std::size(b)), gx, gy))
                 return false;
         }
     }
@@ -459,7 +463,9 @@ bool Interpolator::Impl::Frame(const FrameInputs& in, uint32_t count, uint32_t t
         if (!downOf->Dispatch(b, 3, Groups(ofInput.width, kFiGroup), Groups(ofInput.height, kFiGroup))) return false;
     }
     const Texture& flowColour = ofColour ? *ofColour : color;
-    if (!Hints(in))
+    // The camera-motion hints only where Match copies them as the flow (a reset, or NFRUX_TEST_NO_FLOW): the computed flow takes
+    // no hint, as the nfru-mfg branch creates it (FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS off by default).
+    if ((reset || !pyramidValid || NoFlowTest()) && !Hints(in))
         return false;
     if (reset)
     {

@@ -1,5 +1,13 @@
 # Release notes
 
+## Unreleased
+
+- **Optical flow as Arm's SDK configures it**: no camera-motion hint in the flow (the nfru-mfg branch's default,
+  `FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS` off). Compared directly with Arm's NFRU on its emulation layer, same inputs, Vulkan: final
+  frames 39-55 dB -> 44-56 dB at 2x, flow texels off by more than 1 px 10-41% -> 4-28%. Against true in-between frames within 0.2 dB
+  of before. The hints pass now runs only on a reset, and the match no longer writes its cost: on an RTX 4070, 1280x701 2x D3D12 0.572 /
+  0.564 ms, Vulkan 0.669 / 0.657; 1080p 6x D3D12 1.598 / 1.584, Vulkan 1.710 / 1.683.
+
 ## 0.0.3
 
 - **Network: Arm's NFRU v2 weights**, as Arm released them, in place of the NFRU v15 fine-tune. v15 made visible artefacts on moving

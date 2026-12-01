@@ -15,8 +15,8 @@
 // its bytes are the same, and each is read back as that image gave it, through r_unorm8). Then per texel of the level, TM1's
 // 5x5 block against the warped TP1 at the 49 offsets of +-3 in the Motion Engine's spiral order (equal costs to the earlier,
 // zero off the level); then a Lucas-Kanade step in half precision on the block's border ring (24 texels) around the match,
-// dropped where 1 texel or more, and the coarser level's flow added. Also keeps the match's cost, which the last level
-// compares with the hint's.
+// dropped where 1 texel or more, and the coarser level's flow added. (No match cost is kept: only the hint's replacement read
+// it, and the flow takes no hint.)
 
 #version 450
 #extension GL_EXT_shader_8bit_storage : require
@@ -43,7 +43,6 @@ layout(set = 0, binding = 2)        uniform texture2D r_pyramid_tp1;  // search,
 layout(set = 0, binding = 3)        uniform texture2D r_arm_flow;     // the coarser level's filtered flow
 layout(set = 0, binding = 6)        uniform texture2D r_unorm8;       // 256 x 1 R8: byte q at texel q (ffx_opticalflow_arm_unorm8.glsl)
 layout(set = 0, binding = 4, rg16f) uniform writeonly image2D rw_arm_sub;
-layout(set = 0, binding = 5, r32ui) uniform writeonly uimage2D rw_arm_match;  // the match's cost
 
 #define SR 3
 #define SW (2 * SR + 1)
@@ -150,10 +149,8 @@ void main()
         }
         barrier();
     }
-    const FfxUInt32 cost = FfxUInt32(best) >> 6;
     if (any(greaterThanEqual(pos, LEVEL_DIMS)))
         return;
-    imageStore(rw_arm_match, pos, FfxUInt32x4(cost, 0u, 0u, 0u));
 
     // subpixel_me.comp
     precise float16_t a = float16_t(0.0), b = float16_t(0.0), d = float16_t(0.0), p = float16_t(0.0), q = float16_t(0.0);
