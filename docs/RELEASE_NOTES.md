@@ -15,7 +15,8 @@
 - **The GPU's bilinear filter** for the optical flow's warps (as the emulation layer's shipped shaders sample) and the UI composition.
 - **D3D12 and Vulkan may now differ** in the shipped build (half-precision rounding, fused products); each is checked against the true
   in-between frames instead (synthetic scenes, 1080p: D3D12 42.50 dB, Vulkan 42.55, full precision 42.56). The strict build still gives
-  the same bytes on both.
+  the same bytes on both. Held-out clips, mean PSNR 2x / 3x / 4x / 5x / 6x, 0.0.3 / now (D3D12; Vulkan within 0.02 dB): 38.17 / 38.12,
+  38.64 / 38.66, 40.55 / 40.51, 33.83 / 33.88, 36.84 / 36.80; within 0.07 dB of the PyTorch pipeline (A3), LPIPS not above Arm's (A14).
 
 ## 0.0.3
 
