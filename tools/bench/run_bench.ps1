@@ -62,11 +62,13 @@ $sizes = if ($Quick) { @('1920x1080') } else { @('1280x720', '1920x1080', '2560x
 $gens = @(1, 3, 5)  # generated frames: 2x, 4x, 6x
 $variants = @(
     @{ api = 'd3d12';  name = 'auto';           env = @{} },
+    @{ api = 'd3d12';  name = 'auto fp32';      env = @{ NFRUX_HALF = '0' } },  # without half precision, for the default's sake
     @{ api = 'd3d12';  name = 'cuda/0 tiled';   env = @{ NFRUX_ML = 'cuda'; NFRUX_TEST_CUDA_VARIANT = '0' } },
     @{ api = 'd3d12';  name = 'cuda/1 rows';    env = @{ NFRUX_ML = 'cuda'; NFRUX_TEST_CUDA_VARIANT = '1' } },
     @{ api = 'd3d12';  name = 'dot4';           env = @{ NFRUX_ML = 'dot4' } },
     @{ api = 'd3d12';  name = 'scalar';         env = @{ NFRUX_ML = 'scalar' }; small = $true },
     @{ api = 'vulkan'; name = 'auto';           env = @{} },
+    @{ api = 'vulkan'; name = 'auto fp32';      env = @{ NFRUX_HALF = '0' } },
     @{ api = 'vulkan'; name = 'cuda/0 tiled';   env = @{ NFRUX_ML = 'cuda'; NFRUX_TEST_CUDA_VARIANT = '0' } },
     @{ api = 'vulkan'; name = 'cuda/1 rows';    env = @{ NFRUX_ML = 'cuda'; NFRUX_TEST_CUDA_VARIANT = '1' } },
     @{ api = 'vulkan'; name = 'coopmat';        env = @{ NFRUX_ML = 'coopmat' } },

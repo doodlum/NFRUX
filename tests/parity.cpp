@@ -444,6 +444,7 @@ int main(int argc, char** argv)
     }
     if (which.empty()) which = {"d3d12", "vulkan"};
     std::vector<Results> all;
+    std::vector<double>  truth;  // each run's mean PSNR against the truth (-1: none)
     int bad = 0;
     for (auto& w : which)
     {
@@ -465,6 +466,7 @@ int main(int argc, char** argv)
                 sum += 10 * log10(255.0 * 255.0 / std::max(1e-9, e / (o.size() * 0.75))), ++cnt;
             }
         if (cnt) printf("  %u generated frames, mean PSNR against the truth %.2f dB\n", cnt, sum / cnt);
+        truth.push_back(cnt ? sum / cnt : -1.0);
         if (!g.dump.empty())
             for (auto& [n, v] : r)
                 if (FILE* f = fopen((g.dump + "\\" + w + "_" + n + ".bin").c_str(), "wb")) fwrite(v.data(), 1, v.size(), f), fclose(f);
@@ -511,8 +513,11 @@ int main(int argc, char** argv)
             if (n.rfind("frame", 0) != 0) printf("  %-14s %9zu bytes, %zu differ (%.4f%%)\n", n.c_str(), v.size(), d, 100.0 * d / std::max<size_t>(1, v.size()));
         }
         printf("  %zu generated frames: worst PSNR %.2f dB, off by more than 1: %.5f%%, by more than 3: %.5f%%\n", frames, worst, 100.0 * off1 / std::max<size_t>(1, total), 100.0 * off3 / std::max<size_t>(1, total));
-        // A2: strict, 0 bytes in every output and intermediate; shipped, 60 dB, 99.9% within a code, at most 0.01% over three.
-        if (!frames || (g.strict ? anyDiff != 0 : (worst < 60 || off1 * 1000 > total || off3 * 10000 > total))) printf("  LIMIT MISSED\n"), ++bad;
+        // A2a, strict: 0 bytes in every output and intermediate. A2b, shipped (half precision, fused products: the APIs may differ):
+        // as good against the truth as the first (within 0.1 dB), and no frame broken (40 dB against the first).
+        const bool truthOk = truth[b] < 0 || truth[0] < 0 || truth[b] >= truth[0] - 0.1;
+        if (truth[b] >= 0 && truth[0] >= 0) printf("  against the truth %.2f dB, the first %.2f dB\n", truth[b], truth[0]);
+        if (!frames || (g.strict ? anyDiff != 0 : (worst < 40 || !truthOk))) printf("  LIMIT MISSED\n"), ++bad;
     }
     return bad != 0;
 }

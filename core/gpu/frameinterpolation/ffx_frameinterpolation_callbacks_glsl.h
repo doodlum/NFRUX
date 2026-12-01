@@ -850,7 +850,7 @@ void StoreDynamicMaskTp1(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN Ff
 
 #if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_UAV_WARP_MOTION_QDATA_TP1)
 NFRUX_SLOTS(NFRUX_R32UI, FFX_ARM_FRAMEINTERPOLATION_BIND_UAV_WARP_MOTION_QDATA_TP1, rw_warped_motion_qdata_tp1)
-void UpdateWarpMotionQDataTp1(FFX_PARAMETER_IN FFX_MIN16_I2 iPxSample, FFX_PARAMETER_IN FfxUInt32 qdata)
+void UpdateWarpMotionQDataTp1(FFX_PARAMETER_IN FfxInt32x2 iPxSample, FFX_PARAMETER_IN FfxUInt32 qdata)
 {
 #define F(t) { imageAtomicMax(t, iPxSample, qdata); return; }
     NFRUX_PICK(rw_warped_motion_qdata_tp1, F)
@@ -993,13 +993,13 @@ void StoreFrameinterpolationOutput(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAM
 layout(set     = 0,
        binding = FFX_ARM_FRAMEINTERPOLATION_BIND_UAV_PREVIOUS_INTERPOLATION_SOURCE,
        OUTPUT_IMG_FORMAT) uniform image2D rw_previous_interpolation_source;
-void StorePreviousInterpolationSource(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F4 val)
+void StorePreviousInterpolationSource(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x4 val)  // NFRUX: full precision: the texel as it is
 {
     imageStore(rw_previous_interpolation_source, iPxPos, (cbFI._Options & 0x1000u) != 0u ? val.bgra : val);  // NFRUX: blue first (a BGRA8 history through an RGBA8 view)
 }
 #elif defined(FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_PREVIOUS_INTERPOLATION_SOURCE)
 layout(location = FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_PREVIOUS_INTERPOLATION_SOURCE) out mediump FfxFloat32x4 rw_previous_interpolation_source;
-void StorePreviousInterpolationSource(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F4 val)
+void StorePreviousInterpolationSource(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x4 val)  // NFRUX: full precision: the texel as it is
 {
     // iPxPos is implicit in the fragment-shader variant (gl_FragCoord drives the write).
     rw_previous_interpolation_source = FfxFloat32x4(val);

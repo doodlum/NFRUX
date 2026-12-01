@@ -366,7 +366,7 @@ void warp_flow(int32_t2 output_pixel)
     if (dynamic_mask_p1 > 0 && dynamic_oob)
     {
         uint32_t qdata = 0x7FFFFFFF;
-        UpdateWarpMotionQDataTp1(FFX_MIN16_I2(output_pixel), qdata);
+        UpdateWarpMotionQDataTp1(FfxInt32x2(output_pixel), qdata);
     }
 
     // Do not scatter invalid motion vectors.

@@ -415,22 +415,22 @@ FFX_MIN16_F4 Dequantize(FFX_MIN16_F4 i, FFX_MIN16_F2 quant_params)
 
 FFX_MIN16_F Dequantize(int32_t i, FFX_MIN16_F2 quant_params)
 {
-    return (i - quant_params.y) * quant_params.x;
+    return (FFX_MIN16_F(i) - quant_params.y) * quant_params.x;
 }
 
 FFX_MIN16_F2 Dequantize(int32_t2 i, FFX_MIN16_F2 quant_params)
 {
-    return (i - quant_params.y) * quant_params.x;
+    return (FFX_MIN16_F2(i) - quant_params.y) * quant_params.x;
 }
 
 FFX_MIN16_F3 Dequantize(int32_t3 i, FFX_MIN16_F2 quant_params)
 {
-    return (i - quant_params.y) * quant_params.x;
+    return (FFX_MIN16_F3(i) - quant_params.y) * quant_params.x;
 }
 
 FFX_MIN16_F4 Dequantize(int32_t4 i, FFX_MIN16_F2 quant_params)
 {
-    return (i - quant_params.y) * quant_params.x;
+    return (FFX_MIN16_F4(i) - quant_params.y) * quant_params.x;
 }
 
 int32_t Quantize(FFX_MIN16_F f, FFX_MIN16_F2 quant_params)

@@ -32,21 +32,15 @@ FfxUInt32 ArmU8Zero(texture2D t, FfxInt32 row, FfxInt32x2 dims, FfxInt32x2 p)  /
     return ArmU8(texelFetch(t, FfxInt32x2(p.x, row + p.y), 0).x);
 }
 
-// The layer's sample_bilinear: texel centres at +0.5, the corners clamped.
+layout(set = 0, binding = 1001) uniform sampler s_ArmLinearClamp;  // the device's linear, clamp-to-edge sampler (rhi_nri.cpp)
+
+// The layer's sample_bilinear (texel centres at +0.5, the corners clamped) by the GPU's bilinear filter, as the layer's shipped
+// shaders sample: the position clamped to the level's texel centres, which is clamp-to-edge at the level's edges, so the next level
+// in the same image never leaks in. The filter's weights are the GPU's own (8-bit fractions on most).
 FfxFloat32x4 ArmBilinear(texture2D t, FfxInt32 row, FfxInt32x2 dims, FfxFloat32x2 samplePos)
 {
-    precise FfxFloat32x2 texelPos = samplePos - 0.5f;
-    const FfxInt32x2     base     = FfxInt32x2(floor(texelPos));
-    precise FfxFloat32x2 fraction = texelPos - FfxFloat32x2(base);
-    const FfxInt32x2     maxPos   = dims - FfxInt32x2(1);
-    const FfxFloat32x4   p00      = texelFetch(t, clamp(base, FfxInt32x2(0), maxPos) + FfxInt32x2(0, row), 0);
-    const FfxFloat32x4   p10      = texelFetch(t, clamp(base + FfxInt32x2(1, 0), FfxInt32x2(0), maxPos) + FfxInt32x2(0, row), 0);
-    const FfxFloat32x4   p01      = texelFetch(t, clamp(base + FfxInt32x2(0, 1), FfxInt32x2(0), maxPos) + FfxInt32x2(0, row), 0);
-    const FfxFloat32x4   p11      = texelFetch(t, clamp(base + FfxInt32x2(1, 1), FfxInt32x2(0), maxPos) + FfxInt32x2(0, row), 0);
-    precise FfxFloat32x4 row0     = p00 + (p10 - p00) * fraction.x;
-    precise FfxFloat32x4 row1     = p01 + (p11 - p01) * fraction.x;
-    precise FfxFloat32x4 value    = row0 + (row1 - row0) * fraction.y;
-    return value;
+    const FfxFloat32x2 p = clamp(samplePos, FfxFloat32x2(0.5f), FfxFloat32x2(dims) - 0.5f) + FfxFloat32x2(0.0f, FfxFloat32(row));
+    return textureLod(sampler2D(t, s_ArmLinearClamp), p / FfxFloat32x2(textureSize(t, 0)), 0.0f);
 }
 
 FfxUInt32 ArmQuantize(FfxFloat32 x)  // convert_uint8

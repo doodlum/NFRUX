@@ -278,6 +278,9 @@ public:
             if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) { c.shaderModel = uint32_t(sm.HighestShaderModel); break; }
         }
         LogD3D12Messages(device);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+        c.native16Bit = c.shaderModel >= 0x62 && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
+                        o4.Native16BitShaderOpsSupported;
         c.dot4 = c.shaderModel >= 0x64;
         d3dWave32 = c.dot4 && D3D12Graph::SupportsWave32(device);
         if (d3dWave32 && SteamDeck() && !EnvFlag("NFRUX_D3D12_PARAMS_COPY", false))
@@ -298,7 +301,7 @@ public:
             factory->Release();
             c.driverVersion = uint64_t(umd.QuadPart);
         }
-        Log("D3D12 (NRI): %s, shader model %x, dot4 %d", c.name.c_str(), c.shaderModel, c.dot4);
+        Log("D3D12 (NRI): %s, shader model %x, dot4 %d, 16-bit %d", c.name.c_str(), c.shaderModel, c.dot4, c.native16Bit);
         MakePlan();
         return c.shaderModel >= 0x60;
     }
@@ -324,13 +327,15 @@ public:
         if (!NRI_OK(nri::nriCreateDeviceFromVKDevice(d, dev)) || !Init()) return false;
         
         c.dot4 = (h.mlFeatures & ffx_ml::FEATURE_INTEGER_DOT_PRODUCT) != 0, c.cooperativeMatrix = (h.mlFeatures & ffx_ml::FEATURE_COOPERATIVE_MATRIX) != 0;
+        const uint32_t f16 = ffx_ml::FEATURE_SHADER_FLOAT16 | ffx_ml::FEATURE_STORAGE_BUFFER_16BIT;  // what the half passes may declare
+        c.native16Bit = (h.mlFeatures & f16) == f16;
         {
             VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
             VkPhysicalDeviceProperties2      p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
             if (auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(h.gipa(h.instance, "vkGetPhysicalDeviceProperties2"))) get(h.physicalDevice, &p2);
             c.driverId = uint32_t(dp.driverID), c.driverVersion = p2.properties.driverVersion;
         }
-        Log("Vulkan (NRI): %s, dot4 %d, cooperative matrix %d", c.name.c_str(), c.dot4, c.cooperativeMatrix);
+        Log("Vulkan (NRI): %s, dot4 %d, cooperative matrix %d, 16-bit %d", c.name.c_str(), c.dot4, c.cooperativeMatrix, c.native16Bit);
         MakePlan();
         return true;
     }
@@ -468,8 +473,14 @@ public:
         std::unique_ptr<Pass> p;
         return CreatePasses(&one, 1, &p) ? std::move(p) : nullptr;
     }
-    bool CreatePasses(const Shader* const* shaders, uint32_t count, std::unique_ptr<Pass>* out) override
+    bool CreatePasses(const Shader* const* given, uint32_t count, std::unique_ptr<Pass>* out) override
     {
+        // Every pass in half precision where the GPU does 16-bit arithmetic natively (NFRUX_HALF=0: full precision everywhere).
+        static const bool allowHalf = EnvFlag("NFRUX_HALF", true);
+        std::vector<const Shader*> use(given, given + count);
+        if (c.native16Bit && allowHalf)
+            for (auto& s : use) if (s->half) s = s->half;
+        const Shader* const* shaders = use.data();
         auto shared = std::make_shared<LayoutN>();
         shared->dev = this;
         for (uint32_t i = 0; i < count; ++i)

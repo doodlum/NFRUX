@@ -1,7 +1,10 @@
 """Compiles NFRUX's shaders once from GLSL: SPIR-V for Vulkan, and that SPIR-V through SPIRV-Cross and DXC to DXIL for
 D3D12, so both APIs run the same code. Writes one C++ header with every pass, its DXIL and its D3D12 bindings.
 
-    python build_shaders.py CORE_DIR OUT_DIR [STRICT]   STRICT 1: no compiler may fuse or reorder (both APIs give the same bytes)
+    python build_shaders.py CORE_DIR OUT_DIR [STRICT]   STRICT 1: no compiler may fuse or reorder, full precision only (both
+                                                         APIs give the same bytes: the proof build)
+The shipped build also makes each pass in half precision (FFX_HALF, the source's 16-bit floats as they are), which NFRUX runs
+where the GPU has native 16-bit arithmetic (Shader::half, rhi_nri.cpp).
 SPDX-License-Identifier: MIT
 """
 import concurrent.futures as cf
@@ -39,10 +42,13 @@ passes.append(("kOfArmUnorm8", of_ + "_arm_unorm8", [], "NFRUX_UNUSED", 60))
 INV = P + "INVERTED_DEPTH"
 D = FI + HIST
 BATCH = ["-DNFRUX_BATCH=1"]  # the ...Batch variants: a batch's timesteps in one dispatch, z = timestep (ffx_frameinterpolation_callbacks_glsl.h)
-# Full precision in the source, for both APIs: the 16-bit float types are 32-bit (and no pass may declare 8- or 16-bit types).
+# Full precision: the 16-bit float types are 32-bit (no pass may then declare 8- or 16-bit types). Half precision: FFX_HALF and the
+# source's 16-bit floats as they are (Float16 and 16-bit storage buffers allowed: what NFRUX's loader enables with shaderFloat16).
 F32 = ["-Dfloat16_t=float", "-Df16vec2=vec2", "-Df16vec3=vec3", "-Df16vec4=vec4", "-Dmediump=", "-Dlowp="]
+F16 = ["-DFFX_HALF=1"]
 BANNED = {9: "Float16", 22: "Int16", 39: "Int8", **{c: "a group operation" for c in (18, *range(61, 69), 4423, 4431)},
           **{c: "8/16-bit storage" for c in (4433, 4434, 4435, 4436, 4448, 4449, 4450)}}
+BANNED_HALF = {c: v for c, v in BANNED.items() if c not in (9, 4433)}
 for n, s, d in [("kFiInitWarp", fi_ + "_00_init_warp_pass", D + fmt("rgba16f")),
                 ("kFiWarpFlow", fi_ + "_10_warp_flow_pass", D + fmt("rgba16f")),
                 ("kFiWarpFlowTm1", fi_ + "_11_warp_flow_tm1_pass", D + fmt("rgba16f")),
@@ -86,15 +92,18 @@ ALWAYS = ("kFiDownsample",)  # strict in every build: they round to a texel, oft
 FLOAT_OPS = {127, 129, 131, 133, 136, 140, 141, 142, 143, 144, 145, 146, 147, 148}  # OpFNegate FAdd FSub FMul FDiv FRem and the vector/matrix products
 
 
-def precise(path, name):
-    """Puts NoContraction on every float arithmetic result (as GLSL precise), so neither API's compiler fuses a * b + c."""
+def precise(path, name, half):
+    """Strict passes: puts NoContraction on every float arithmetic result (as GLSL precise), so neither API's compiler fuses a * b + c."""
     w = list(memoryview(open(path, "rb").read()).cast("I"))
+    strict = not RELAXED or name.startswith(ALWAYS)
+    banned = BANNED_HALF if half else BANNED
     has, ops, first, i = set(), [], None, 5
     while i < len(w):
         op, n = w[i] & 0xffff, w[i] >> 16
-        if op == 17 and w[i + 1] in BANNED:
-            raise RuntimeError(f"{name}: declares {BANNED[w[i + 1]]}")
-        if 143 <= op <= 148 or (op == 12 and w[i + 4] in (46, 50, 66, 67, 69)):  # products, mix, fma, length, normalize: each API's compiler fuses them its own way
+        if op == 17 and w[i + 1] in banned:
+            raise RuntimeError(f"{name}: declares {banned[w[i + 1]]}")
+        # products, mix, fma, length, normalize: each API's compiler fuses them its own way (only the strict passes must match)
+        if strict and (143 <= op <= 148 or (op == 12 and w[i + 4] in (46, 50, 66, 67, 69))):
             raise RuntimeError(f"{name}: opaque operation {op, w[i + 4] if op == 12 else 0}; write it out")
         if op == 71 and w[i + 2] == 42:
             has.add(w[i + 1])
@@ -103,26 +112,43 @@ def precise(path, name):
         if op in FLOAT_OPS:
             ops.append(w[i + 2])
         i += n
-    add = [] if RELAXED and not name.startswith(ALWAYS) else [x for r in ops if r not in has for x in ((3 << 16) | 71, r, 42)]
+    add = [x for r in ops if r not in has for x in ((3 << 16) | 71, r, 42)] if strict else []
     w[first:first] = add
     import struct
     open(path, "wb").write(struct.pack(f"<{len(w)}I", *w))
 
 
 def build(job):
-    name, src, defs, inv, sm, v = job
-    n = name + ("Inv" if v else "")
+    try:
+        return build_one(job)
+    except RuntimeError as e:
+        if not job[-1]:
+            raise
+        HALF_FAILED.append((job[0] + ("Inv" if job[5] else ""), str(e).splitlines()[2:4]))
+        return None  # that pass in full precision
+
+
+HALF_FAILED = []
+
+
+def build_one(job):
+    name, src, defs, inv, sm, v, half = job
+    n = name + ("Inv" if v else "") + ("H" if half else "")
     b = os.path.join(out, n)
-    run([GLSLANG, "-V", "--target-env", "vulkan1.1", "-S", "comp", *F32, *defs, f"-D{inv}={v}", "-Igpu", "-Igpu/opticalflow",
+    if half:
+        sm = max(sm, 62)  # native 16-bit types
+    run([GLSLANG, "-V", "--target-env", "vulkan1.1", "-S", "comp", *(F16 if half else F32), *defs, f"-D{inv}={v}", "-Igpu", "-Igpu/opticalflow",
          "-Igpu/frameinterpolation", "-Ishaders/opticalflow", "-o", b + ".spv", src + ".glsl"])
     run([tool("spirv-opt"), "--eliminate-dead-functions", b + ".spv", "-o", b + ".spv"])
-    precise(b + ".spv", n)
+    precise(b + ".spv", n, half)
     run([tool("spirv-val"), "--target-env", "vulkan1.1", b + ".spv"])
+    if half and 9 not in caps(b + ".spv"):
+        return None  # no 16-bit arithmetic in it: the full-precision pass is the same
     run([XCROSS, b + ".spv", "--hlsl", "--shader-model", "62" if sm >= 62 else "60", *(["--hlsl-enable-16bit-types"] if sm >= 62 else []),
          "--output", b + ".hlsl"])
-    if True:  # full precision everywhere, so D3D12 matches Vulkan
+    if True:
         h = open(b + ".hlsl").read()
-        for k in ("float", "int", "uint"):
+        for k in ("float", "int", "uint"):  # min16 types (relaxed precision) as 32-bit: half precision is the H variants' explicit 16-bit types
             h = h.replace("min16" + k, k)
         if "uint64_t" in h:  # SPIRV-Cross emits the 32-bit intrinsic for 64-bit buffer atomics
             h = h.replace(".InterlockedMin(", ".InterlockedMin64(")
@@ -153,10 +179,30 @@ def build(job):
     return n, open(b + ".spv", "rb").read(), open(b + ".dxil", "rb").read(), sorted(set(binds)), sm
 
 
-jobs = [(n, s, d, i, sm, v) for n, s, d, i, sm in passes for v in (0, 1)]
+def caps(path):
+    w = memoryview(open(path, "rb").read()).cast("I")
+    found, i = set(), 5
+    while i < len(w):
+        op, n = w[i] & 0xffff, w[i] >> 16
+        if op == 17:
+            found.add(w[i + 1])
+        elif 19 <= op <= 39:
+            break
+        i += n
+    return found
+
+
+# The shipped build: a half-precision variant of each pass (but the reductions, strict in every build).
+# Full precision only: the reductions, and the hints (a reset's, once; their reprojected UVs need fp32).
+HALVES = RELAXED and os.environ.get("NFRUX_NO_HALF_BUILD") is None
+FULL = ALWAYS + ("kOfMvHints",)
+jobs = [(n, s, d, i, sm, v, h) for n, s, d, i, sm in passes for v in (0, 1) for h in ((0, 1) if HALVES and not n.startswith(FULL) else (0,))]
 os.chdir(core)
 with cf.ThreadPoolExecutor() as ex:
-    built = list(ex.map(build, jobs))
+    built = [b for b in ex.map(build, jobs) if b]
+names = {b[0] for b in built}
+for n, why in sorted(HALF_FAILED):
+    print(f"{n}: no half variant: {' '.join(why)}")
 
 # The network's D3D12 kernels, one per layer shape: K, stride, input words of both sources, output channels, resize, per-channel
 # rescale, table, output into an image (model_layers prints each layer's).
@@ -200,10 +246,12 @@ def arr(b):
 tmp = os.path.join(out, "nfrux_shaders.h.tmp")
 with open(tmp, "w") as f:
     f.write("// Generated by tools/build_shaders.py.\n#pragma once\n#include \"rhi.h\"\nnamespace nfrux::shaders {\n")
-    for n, spv, dxil, binds, sm in built:
+    for n, spv, dxil, binds, sm in sorted(built, key=lambda b: not b[0].endswith("H")):  # the half variants first: the passes point at them
+        base = n[:-1] if n.endswith("H") and n[:-1] in names else n
+        half = f"&{n}H" if n + "H" in names else "nullptr"
         f.write(f"inline constexpr uint32_t {n}_spv[]={{{arr(spv)}}};\ninline constexpr uint32_t {n}_dxil[]={{{arr(dxil)}}};\n")
         f.write(f"inline constexpr ShaderBinding {n}_b[]={{" + ",".join(f"{{{b},BindKind::{k}}}" for b, k in binds) + "};\n")
-        f.write(f'inline constexpr Shader {n}{{"{n}",{n}_spv,{len(spv)},{n}_dxil,{len(dxil)},{n}_b,{len(binds)},{sm}}};\n')
+        f.write(f'inline constexpr Shader {n}{{"{base}",{n}_spv,{len(spv)},{n}_dxil,{len(dxil)},{n}_b,{len(binds)},{sm},{half}}};\n')
     f.write("struct ConvShader { int32_t key[9]; bool dot4, wave32; uint32_t px, ocb, gy; const uint32_t* dxil; size_t bytes; };\n")
     for l, d, wave32, px, ocb, gy, n, b in convs:
         f.write(f"inline constexpr uint32_t {n}[]={{{arr(b)}}};\n")
@@ -218,4 +266,4 @@ KERNELS = {"scalar": ["-DML_PATH_SCALAR=1"], "dot4": ["-DML_PATH_DOT4=1"], "dot4
 for n, d in KERNELS.items():
     run([GLSLANG, "-V", "--target-env", "vulkan1.2", "-S", "comp", *d, "--vn", "ffx_ml_conv2d_" + n,
          "-o", os.path.join(out, f"ffx_ml_conv2d_{n}_spv.h"), os.path.join("ml", "conv2d.comp")])
-print(f"{len(built)} shaders, {os.path.getsize(os.path.join(out, 'nfrux_shaders.h')) >> 10} KB")
+print(f"{len(built)} shaders ({sum(n.endswith('H') and n[:-1] in names for n in names)} in half precision),{os.path.getsize(os.path.join(out, 'nfrux_shaders.h')) >> 10} KB")

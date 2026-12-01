@@ -32,6 +32,7 @@ struct Shader
     const ShaderBinding* bindings;  // D3D12's (Vulkan reads them from the SPIR-V)
     uint32_t             bindingCount;
     uint32_t             shaderModel;  // D3D12's, 60 / 62 / 66
+    const Shader*        half = nullptr;  // the same pass in half precision (the shipped build), run where Caps::native16Bit
 };
 
 // A texture NFRUX owns, or one of the host's for one frame (Device::Wrap). uintView: an R32_UINT view was made.
@@ -86,7 +87,7 @@ struct Caps
     uint32_t    vendorId = 0, deviceId = 0;
     uint32_t    driverId = 0;       // Vulkan: VkDriverId; D3D12: 0
     uint64_t    driverVersion = 0;  // Vulkan: driverVersion; D3D12: the user-mode driver's version
-    bool        native16Bit = false, dot4 = false, cooperativeMatrix = false, cuda = false, opticalFlow = false;
+    bool        native16Bit = false /* 16-bit float arithmetic: D3D12 Native16BitShaderOps (SM 6.2), Vulkan shaderFloat16 enabled */, dot4 = false, cooperativeMatrix = false, cuda = false, opticalFlow = false;
     uint32_t    shaderModel = 0;  // D3D12: 60, 62, 64, 66, ...
     std::string Describe() const;
 };

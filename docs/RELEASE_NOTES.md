@@ -7,6 +7,15 @@
   frames 39-55 dB -> 44-56 dB at 2x, flow texels off by more than 1 px 10-41% -> 4-28%. Against true in-between frames within 0.2 dB
   of before. The hints pass now runs only on a reset, and the match no longer writes its cost: on an RTX 4070, 1280x701 2x D3D12 0.572 /
   0.564 ms, Vulkan 0.669 / 0.657; 1080p 6x D3D12 1.598 / 1.584, Vulkan 1.710 / 1.683.
+- **Half precision**, as Arm's SDK runs its fp16 shaders: every pass but the colour reductions and the hints in 16-bit floats on GPUs
+  with native 16-bit arithmetic (D3D12 shader model 6.2; Vulkan shaderFloat16, which NFRUX's loader enables), full precision elsewhere.
+  `NFRUX_HALF=0` turns it off; the benchmark kit times both. Meant for GPUs where 16-bit runs at twice the 32-bit rate (AMD, Intel,
+  Steam Deck; not yet measured). On an RTX 4070 (the same rate) it costs a little at large sizes, fp32 / half: D3D12 1280x701 2x
+  0.561 / 0.558 ms, 1080p 6x 1.584 / 1.595, 4K 6x 2.641 / 2.698; Vulkan 0.655 / 0.651, 1.679 / 1.711, 2.901 / 2.983.
+- **The GPU's bilinear filter** for the optical flow's warps (as the emulation layer's shipped shaders sample) and the UI composition.
+- **D3D12 and Vulkan may now differ** in the shipped build (half-precision rounding, fused products); each is checked against the true
+  in-between frames instead (synthetic scenes, 1080p: D3D12 42.50 dB, Vulkan 42.55, full precision 42.56). The strict build still gives
+  the same bytes on both.
 
 ## 0.0.3
 
