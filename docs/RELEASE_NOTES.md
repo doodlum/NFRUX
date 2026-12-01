@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.0.3
 
 - **Network: Arm's NFRU v2 weights**, as Arm released them, in place of the NFRU v15 fine-tune. v15 made visible artefacts on moving
   shadows and moving objects that Arm's weights do not. The timestep prior NFRUX applies in the composite stays, at every multiplier.
@@ -19,6 +19,8 @@
   3.863 / 3.734 (docs/RESULTS.md, "Small sizes").
 - `ngx_harness --time` prints three decimal places.
 - Every path still gives the same image as every other.
+- **Help wanted**: still only the RTX 4070 (and a Steam Deck OLED) has been measured. The benchmark kit (`NFRUX_bench_kit_0.0.3.zip`,
+  docs/OPTIMISING.md) checks correctness and times every path on your GPU in about ten minutes. Please send the report.
 
 ## 0.0.2
 
