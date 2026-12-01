@@ -279,8 +279,10 @@ public:
         }
         LogD3D12Messages(device);
         D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
+        // Not on WARP (the software adapter, no game's GPU): Windows Server 2022's gives different frames from run to run in the half
+        // passes (CI, 2026-12-01; a current WARP does not).
         c.native16Bit = c.shaderModel >= 0x62 && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
-                        o4.Native16BitShaderOpsSupported;
+                        o4.Native16BitShaderOpsSupported && c.name.find("Microsoft Basic Render") == std::string::npos;
         c.dot4 = c.shaderModel >= 0x64;
         d3dWave32 = c.dot4 && D3D12Graph::SupportsWave32(device);
         if (d3dWave32 && SteamDeck() && !EnvFlag("NFRUX_D3D12_PARAMS_COPY", false))

@@ -162,7 +162,8 @@ During Evaluate -> back buffer, Success, interpolator disabled for that size, lo
   SDK compiles its fp16 shaders; `Shader::half`), which NFRUX runs where the GPU does 16-bit float arithmetic natively (D3D12
   Native16BitShaderOps, shader model 6.2; Vulkan shaderFloat16 and storageBuffer16BitAccess enabled, which NFRUX's loader turns on);
   `NFRUX_HALF=0` turns it off. Full precision in every build: the reduction passes (01-03, which round to a texel, often from an exact
-  half), the motion-vector hints (reprojected UVs), the colour history's store, and every pass on a GPU without native 16-bit;
+  half), the motion-vector hints (reprojected UVs), the colour history's store, and every pass on a GPU without native 16-bit or on
+  WARP (Windows Server 2022's gives different frames from run to run in the half passes);
 - the build fails if a pass declares Int16, Int8, 8-bit or 16-bit storage other than storage buffers, or any group operation (half passes
   may declare Float16 and 16-bit storage buffers);
 - bilinear reads use the GPU's filter (the device's linear clamp-to-edge sampler), positions clamped to the region's texel centres so a
