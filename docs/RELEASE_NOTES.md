@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.0.4
 
 - **Optical flow as Arm's SDK configures it**: no camera-motion hint in the flow (the nfru-mfg branch's default,
   `FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS` off). Compared directly with Arm's NFRU on its emulation layer, same inputs, Vulkan: final
@@ -17,6 +17,9 @@
   in-between frames instead (synthetic scenes, 1080p: D3D12 42.50 dB, Vulkan 42.55, full precision 42.56). The strict build still gives
   the same bytes on both. Held-out clips, mean PSNR 2x / 3x / 4x / 5x / 6x, 0.0.3 / now (D3D12; Vulkan within 0.02 dB): 38.17 / 38.12,
   38.64 / 38.66, 40.55 / 40.51, 33.83 / 33.88, 36.84 / 36.80; within 0.07 dB of the PyTorch pipeline (A3), LPIPS not above Arm's (A14).
+- **Help wanted**: still only the RTX 4070 (and a Steam Deck OLED) has been measured, and half precision is aimed at the GPUs that have
+  not. The benchmark kit (`NFRUX_bench_kit_0.0.4.zip`, docs/OPTIMISING.md) checks correctness and times every path on your GPU, with and
+  without half precision, in about ten minutes. Please send the report.
 
 ## 0.0.3
 
